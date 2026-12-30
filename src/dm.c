@@ -2,6 +2,8 @@
 #include "log.h"
 #include "ascii.h"
 #include "util.h"
+#include <curl/easy.h>
+#include <curl/multi.h>
 #include <math.h>
 #include <errno.h>
 #include <stddef.h>
@@ -13,7 +15,7 @@
 #include <parg/parg.h>
 
 char time_buf[TIME_BUF_SIZE];
-char err_buf[ERR_BUF_SIZE];
+char err_buf[CURL_ERROR_SIZE];
 
 const char *exec_name;
 
@@ -24,16 +26,15 @@ int main(int argc, char *argv[])
 
         FILE *input_file = NULL;
 
-        CURL *curl;
         CURLcode res_init, res_setopt;
 
-        struct dm_context dm_ctx;
-        struct dm_download dm_dl;
+        struct dm_context ctx;
+        struct dm_download download;
         struct parg_state ps;
 
         exec_name = base_path(argv[0]);
 
-        if (dm_context_init(&dm_ctx, INPUT_CLI) != DM_OK)
+        if (dm_context_init(&ctx, INPUT_CLI) != DM_OK)
                 goto out;
 
         if (dm_validate_argc(argc) != DM_OK)
@@ -41,106 +42,37 @@ int main(int argc, char *argv[])
 
         parg_init(&ps);
 
-        dm_parse_args(&dm_ctx, &ps, optend, argv, OPTION_STRING);
-        if (dm_validate_args(&dm_ctx, (size_t)ps.optind, argc) != DM_OK)
+        dm_parse_args(&ctx, &download, &ps, optend, argv, OPTION_STRING);
+        if (dm_validate_args(&ctx, (size_t)ps.optind, argc) != DM_OK)
                 goto out_dm_cleanup;
 
         res_init = curl_global_init(CURL_GLOBAL_ALL);
         if (res_init != CURLE_OK)
                 goto out_dm_cleanup;
 
-        curl = curl_easy_init();
-        if (!curl)
-                goto out_curl_cleanup;
+        dm_download_init(&download, DOWNLOAD_ASYNC);
 
-        dm_download_init(&dm_dl, curl, DOWNLOAD_SYNC);
-
-        res_setopt = curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, err_buf);
-        if (res_setopt != CURLE_OK)
-                goto out_dl_cleanup;
-
-        res_setopt = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, dm_data_cb);
-        if (res_setopt != CURLE_OK) {
-                LOG_FATAL(err_buf);
-                goto out_dl_cleanup;
-        }
-
-        res_setopt = curl_easy_setopt(curl, CURLOPT_WRITEDATA, &dm_dl);
-        if (res_setopt != CURLE_OK) {
-                LOG_FATAL(err_buf);
-                goto out_dl_cleanup;
-        } 
-
-        res_setopt = curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, dm_progress_cb);
-        if (res_setopt != CURLE_OK) {
-                LOG_FATAL(err_buf);
-                goto out_dl_cleanup;
-        }
-
-        res_setopt = curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &dm_dl);
-        if (res_setopt != CURLE_OK) {
-                LOG_FATAL(err_buf);
-                goto out_dl_cleanup;
-        } 
-
-        res_setopt = curl_easy_setopt(curl, CURLOPT_NOPROGRESS, !PROGRESS_BAR_FLAG);
-        if (res_setopt != CURLE_OK) {
-                LOG_FATAL(err_buf);
-                goto out_dl_cleanup;
-        }
-
-        res_setopt = curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, dm_header_cb);
-        if (res_setopt != CURLE_OK) {
-                LOG_FATAL(err_buf);
-                goto out_dl_cleanup;
-        }
-
-        res_setopt = curl_easy_setopt(curl, CURLOPT_HEADERDATA, &dm_dl);
-        if (res_setopt != CURLE_OK) {
-                LOG_FATAL(err_buf);
-                goto out_dl_cleanup;
-        }
-
-        res_setopt = curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, LOW_SPEED_LIMIT_FLAG);
-        if (res_setopt != CURLE_OK) {
-                LOG_FATAL(err_buf);
-                goto out_dl_cleanup;
-        }
-
-        res_setopt = curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, LOW_SPEED_TIME_FLAG);
-        if (res_setopt != CURLE_OK) {
-                LOG_FATAL(err_buf);
-                goto out_dl_cleanup;
-        }
-
-        res_setopt = curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, FOLLOWLOCATION_FLAG);
-        if (res_setopt != CURLE_OK) {
-                LOG_FATAL(err_buf);
-                goto out_dl_cleanup;
-        }
-
-        if (dm_ctx.input_method == INPUT_CLI) {
-                if (dm_input_cli(&dm_dl, (size_t)ps.optind, argc, argv) != DM_OK)
+        if (ctx.input_method == INPUT_CLI) {
+                if (dm_input_cli(&download, (size_t)ps.optind, argc, argv) != DM_OK)
                         goto out_dl_cleanup;
         } else {
-                input_file = fopen(dm_ctx.input_filepath, FILE_MODE_READ_BINARY);
+                input_file = fopen(ctx.input_filepath, FILE_MODE_READ_BINARY);
                 if (!input_file) {
                         LOG_FATAL(strerror(errno));
                         goto out_dl_cleanup;
                 }
 
-                if (dm_input_file(&dm_ctx, &dm_dl, input_file) != DM_OK)
+                if (dm_input_file(&ctx, &download, input_file) != DM_OK)
                         goto out_dl_cleanup;
 
                 if (input_file)
                         fclose(input_file);
         }
 
-        if (dm_download_perform(&dm_ctx, &dm_dl) != DM_OK) {
-                putc('\n', stdout);
+        if (dm_download_perform(&ctx, &download) != DM_OK) {
                 LOG_ERROR_VA("download %zu out of %zu failed: %s",
-                                dm_dl.idx + 1,
-                                dm_dl.count,
+                                download.idx + 1,
+                                download.count,
                                 err_buf);
                 goto out_dl_cleanup;
         }
@@ -155,11 +87,11 @@ int main(int argc, char *argv[])
         retval = EXIT_SUCCESS;
 
 out_dl_cleanup:
-        dm_download_cleanup(&dm_dl);
+        dm_download_cleanup(&download);
 out_curl_cleanup:
         curl_global_cleanup();
 out_dm_cleanup:
-        dm_context_cleanup(&dm_ctx);
+        dm_context_cleanup(&ctx);
 out:
         return retval;
 }
@@ -169,22 +101,22 @@ size_t dm_header_cb(char *buffer,
                 size_t nitems,
                 void *userdata)
 {
-        struct dm_download *dm_dl = userdata;
+        struct dm_download *download = userdata;
 
-        size_t filename_len;
-        char *end;
-        char *p = memmem(buffer,
+        char *buf_end;
+
+        size_t len;
+        char *filename = memmem(buffer,
                         nitems,
                         HEADER_FILENAME_KEY,
                         strlen(HEADER_FILENAME_KEY));
 
-        if (p) {
-                p += strlen(HEADER_FILENAME_KEY);
-                end = buffer + size * nitems - 2;
-                filename_len = (size_t)(end - p);
-                        
+        if (filename) {
+                filename += strlen(HEADER_FILENAME_KEY);
+                buf_end = buffer + size * nitems - 2;
+                len = (size_t)(buf_end - filename);
 
-                dm_dl->server_filename = strndup(p, filename_len);
+                download->server_filename = strndup(filename, len);
         }
 
         return size * nitems;
@@ -196,37 +128,40 @@ int dm_progress_cb(void *clientp,
                 curl_off_t ultotal,
                 curl_off_t ulnow)
 {
-        struct dm_download *dm_dl = clientp;
+        struct dm_transfer *transfer = clientp;
 
-        (void)ultotal;
-        (void)ulnow;
+        if (!transfer)
+                return 0;
 
-        dm_log_download_progress(dm_dl, dltotal, dlnow);
+        dm_log_download_progress(transfer->download,
+                        transfer->easy,
+                        dltotal,
+                        dlnow);
 
-        return CURLE_OK;
+        return 0;
 }
 
 size_t dm_data_cb(char *buffer, size_t size, size_t nmemb, void *userp)
 {
-        struct dm_download *dm_dl = userp;
+        FILE *file = userp;
 
         /*
          * Pass 1 as the element size so fwrite's return value
          * aligns with libcurl's expectations of bytes written.
          */
-        return fwrite(buffer, 1, size * nmemb, dm_dl->file);
+        return fwrite(buffer, 1, size * nmemb, file);
 }
 
-int dm_context_init(struct dm_context *dm_ctx, int input_method)
+int dm_context_init(struct dm_context *ctx, int input_method)
 {
         int retval = -DM_FAIL;
 
-        if (!dm_ctx)
+        if (!ctx)
                 goto out;
 
-        dm_ctx->input_method = input_method;
-        dm_ctx->input_filepath = NULL;
-        dm_ctx->dirpath = NULL;
+        ctx->input_method = input_method;
+        ctx->input_filepath = NULL;
+        ctx->dirpath = NULL;
 
         retval = DM_OK;
 
@@ -234,28 +169,26 @@ out:
         return retval;
 }
 
-void dm_context_cleanup(struct dm_context *dm_ctx)
+void dm_context_cleanup(struct dm_context *ctx)
 {
-        free(dm_ctx->input_filepath);
-        free(dm_ctx->dirpath);
+        free(ctx->input_filepath);
+        free(ctx->dirpath);
 }
 
-int dm_download_init(struct dm_download *dm_dl, CURL *curl, int mode)
+int dm_download_init(struct dm_download *download, int mode)
 {
         int retval = -DM_FAIL;
 
-        if (!dm_dl || !curl)
+        if (!download)
                 goto out;
 
-        dm_dl->mode = mode;
-        dm_dl->curl = curl;
-        dm_dl->file = NULL;
-        dm_dl->count = 0;
-        dm_dl->idx = 0;
-        dm_dl->url = NULL;
-        dm_dl->server_filename = NULL;
-        dm_dl->filename = NULL;
-        dm_dl->filepath = NULL;
+        download->mode = mode;
+        download->count = 0;
+        download->idx = 0;
+        download->server_filename = NULL;
+        download->url = NULL;
+        download->filename = NULL;
+        download->filepath = NULL;
 
         retval = DM_OK;
 
@@ -263,115 +196,309 @@ out:
         return retval;
 }
 
-void dm_download_cleanup(struct dm_download *dm_dl)
+void dm_download_cleanup(struct dm_download *download)
 {
-        for (size_t i = 0; i < dm_dl->count; i++)
-                free(dm_dl->filepath[i]);
+        for (size_t i = 0; i < download->count; i++)
+                free(download->filepath[i]);
 
-        free(dm_dl->filepath);
+        free(download->filepath);
 
-        for (size_t i = 0; i < dm_dl->count; i++)
-                free(dm_dl->filename[i]);
+        for (size_t i = 0; i < download->count; i++)
+                free(download->filename[i]);
 
-        free(dm_dl->filename);
+        free(download->filename);
 
-        for (size_t i = 0; i < dm_dl->count; i++)
-                free(dm_dl->url[i]);
+        for (size_t i = 0; i < download->count; i++)
+                free(download->url[i]);
 
-        free(dm_dl->url);
-
-        curl_easy_cleanup(dm_dl->curl);
+        free(download->url);
 }
 
-int dm_download_perform(struct dm_context *dm_ctx, struct dm_download *dm_dl)
+int dm_download_perform(struct dm_context *ctx, struct dm_download *download)
 {
         int retval = -DM_FAIL;
 
         size_t size;
         char *temp;
 
-        /* TODO: Implement asynchronous downloads using curl's multimode. */
-        if (dm_dl->mode != DOWNLOAD_SYNC)
-                goto out;
+        for (size_t i = 0; i < download->count; i++) {
+                const char *dir = ctx->dirpath ? ctx->dirpath : "";
 
-        for (size_t i = 0; i < dm_dl->count; i++) {
-                const char *dir = dm_ctx->dirpath ? dm_ctx->dirpath : "";
-
-                size = strlen(dir) + strlen(dm_dl->filename[i]) + 1;
+                size = strlen(dir) + strlen(download->filename[i]) + 1;
                 temp = malloc(size);
                 if (!temp)
                         goto out;
 
                 strcpy(temp, dir);
-                strcat(temp, dm_dl->filename[i]);
+                strcat(temp, download->filename[i]);
 
-                dm_dl->filepath[i] = temp;
+                download->filepath[i] = temp;
+        }
 
-                if (dm_download_sync(dm_dl, dm_dl->filepath[i], dm_dl->url[i]) != DM_OK)
+        if (download->mode == DOWNLOAD_ASYNC) {
+                if (dm_download_async(download) != DM_OK)
                         goto out;
+        } else {
+                if (dm_download_sync(download) != DM_OK)
+                        goto out;
+        }
 
-
-                if (dm_dl->server_filename) {
-                        if (strcmp(dm_dl->filename[i], dm_dl->server_filename) != 0) {
-                                size = strlen(dm_ctx->dirpath) + strlen(dm_dl->server_filename) + 1;
+        for (size_t i = 0; i < download->count; i++) {
+                if (download->server_filename) {
+                        if (strcmp(download->filename[i], download->server_filename) != 0) {
+                                size = strlen(ctx->dirpath) + strlen(download->server_filename) + 1;
                                 temp = malloc(size);
                                 if (!temp)
                                         goto out;
 
-                                strcpy(temp, dm_ctx->dirpath);
-                                strcat(temp, dm_dl->server_filename);
+                                strcpy(temp, ctx->dirpath);
+                                strcat(temp, download->server_filename);
 
-                                if (rename(dm_dl->filepath[i], temp) < 0)
+                                if (rename(download->filepath[i], temp) < 0)
                                         goto out;
 
                                 free(temp);
                         }
 
-                        free(dm_dl->server_filename);
-                        dm_dl->server_filename = NULL;
+                        free(download->server_filename);
+                        download->server_filename = NULL;
                 }
         }
 
+
         retval = DM_OK;
 
 out:
         return retval;
 }
 
-int dm_download_sync(struct dm_download *dm_dl,
-                const char *path,
-                const char *url)
+static CURLcode dm_configure_easy(struct dm_transfer *transfer)
+{
+        CURLcode res;
+
+#define SETOPT(option, value) \
+        do { \
+                res = curl_easy_setopt(transfer->easy, option, value); \
+                if (res != CURLE_OK) \
+                        return res; \
+        } while (0)
+
+        SETOPT(CURLOPT_ERRORBUFFER, transfer->error);
+        SETOPT(CURLOPT_WRITEFUNCTION, dm_data_cb);
+        SETOPT(CURLOPT_WRITEDATA, transfer->file);
+
+        SETOPT(CURLOPT_HEADERFUNCTION, dm_header_cb);
+        SETOPT(CURLOPT_HEADERDATA, transfer);
+
+        SETOPT(CURLOPT_XFERINFOFUNCTION, dm_progress_cb);
+        SETOPT(CURLOPT_XFERINFODATA, transfer);
+
+        SETOPT(CURLOPT_NOPROGRESS, !PROGRESS_BAR_FLAG);
+        SETOPT(CURLOPT_LOW_SPEED_LIMIT, LOW_SPEED_LIMIT_FLAG);
+        SETOPT(CURLOPT_LOW_SPEED_TIME, LOW_SPEED_TIME_FLAG);
+        SETOPT(CURLOPT_FOLLOWLOCATION, FOLLOWLOCATION_FLAG);
+
+        SETOPT(CURLOPT_URL,
+                        transfer->download->url[transfer->idx]);
+
+#undef SETOPT
+
+        return CURLE_OK;
+}
+
+int dm_download_sync(struct dm_download *download)
 {
         int retval = -DM_FAIL;
+        CURLcode res;
 
-        CURLcode res_setopt, res_perform;
+        struct dm_transfer transfer = {0};
 
-        FILE *file = fopen(path, FILE_MODE_WRITE_BINARY);
-        if (!file) {
-                strcpy(err_buf, strerror(errno));
+        if (!download || !download->count)
                 goto out;
+
+        transfer.download = download;
+        transfer.easy = curl_easy_init();
+
+        if (!transfer.easy)
+                goto out;
+
+        for (size_t i = 0; i < download->count; i++) {
+                transfer.idx = i;
+
+                transfer.file = fopen(download->filepath[i],
+                                FILE_MODE_WRITE_BINARY);
+                if (!transfer.file) {
+                        snprintf(transfer.error, sizeof transfer.error,
+                                        "%s", strerror(errno));
+                        goto out_curl_cleanup;
+                }
+
+                res = dm_configure_easy(&transfer);
+                if (res != CURLE_OK)
+                        goto out_file_cleanup;
+
+                transfer.result = curl_easy_perform(transfer.easy);
+
+                fclose(transfer.file);
+                transfer.file = NULL;
+
+                if (transfer.result != CURLE_OK)
+                        goto out_curl_cleanup;
         }
-
-        dm_dl->file = file;
-        dm_dl->current_filename = base_path(path);
-
-        res_setopt = curl_easy_setopt(dm_dl->curl, CURLOPT_URL, url);
-        if (res_setopt != CURLE_OK)
-                goto out_close_file;
-
-        res_perform = curl_easy_perform(dm_dl->curl);
-        if (res_perform != CURLE_OK)
-                goto out_close_file;
 
         retval = DM_OK;
 
-out_close_file:
-        fclose(dm_dl->file);
+out_file_cleanup:
+        if (transfer.file)
+                fclose(transfer.file);
+
+out_curl_cleanup:
+        curl_easy_cleanup(transfer.easy);
+
 out:
         return retval;
 }
 
-int dm_parse_args(struct dm_context *dm_ctx,
+int dm_download_async(struct dm_download *download)
+{
+        int retval = -DM_FAIL;
+        CURLcode res;
+
+        CURLM *multi = NULL;
+        CURLMcode res_multi;
+
+        int still_running = 0;
+        int completed = 0;
+
+        if (!download || !download->count)
+                goto out;
+
+        download->transfer = calloc(download->count,
+                        sizeof *download->transfer);
+        if (!download->transfer)
+                goto out;
+
+        multi = curl_multi_init();
+        if (!multi)
+                goto out_transfer_cleanup;
+
+        res_multi = curl_multi_setopt(multi,
+                        CURLMOPT_MAXCONNECTS, MAX_PARALLEL);
+        if (res_multi != CURLM_OK)
+                goto out_multi_cleanup;
+
+        for (size_t i = 0; i < download->count; i++) {
+                struct dm_transfer *transfer = &download->transfer[i];
+
+                transfer->download = download;
+                transfer->idx = i;
+
+                transfer->easy = curl_easy_init();
+                if (!transfer->easy)
+                        goto out_multi_cleanup;
+
+                transfer->file = fopen(download->filepath[i],
+                                FILE_MODE_WRITE_BINARY);
+                if (!transfer->file) {
+                        snprintf(transfer->error,
+                                        sizeof transfer->error,
+                                        "%s", strerror(errno));
+                        goto out_multi_cleanup;
+                }
+
+                res = dm_configure_easy(transfer);
+                if (res != CURLE_OK)
+                        goto out_multi_cleanup;
+
+                res_multi = curl_multi_add_handle(multi,
+                                transfer->easy);
+                if (res_multi != CURLM_OK)
+                        goto out_multi_cleanup;
+
+                transfer->added = true;
+        }
+
+        res_multi = curl_multi_perform(multi, &still_running);
+        if (res_multi != CURLM_OK)
+                goto out_multi_cleanup;
+
+        while (still_running) {
+                int numfds;
+
+                res_multi = curl_multi_poll(multi,
+                                NULL, 0, 1000, &numfds);
+                if (res_multi != CURLM_OK)
+                        goto out_multi_cleanup;
+
+                res_multi = curl_multi_perform(multi,
+                                &still_running);
+                if (res_multi != CURLM_OK)
+                        goto out_multi_cleanup;
+        }
+
+        int msgs_left;
+        CURLMsg *msg;
+
+        while ((msg = curl_multi_info_read(multi, &msgs_left))) {
+                if (msg->msg != CURLMSG_DONE)
+                        continue;
+
+                for (size_t i = 0; i < download->count; i++) {
+                        struct dm_transfer *transfer =
+                                &download->transfer[i];
+
+                        if (transfer->easy != msg->easy_handle)
+                                continue;
+
+                        transfer->result = msg->data.result;
+                        completed++;
+                        break;
+                }
+        }
+
+        if (completed == download->count) {
+                retval = DM_OK;
+
+                for (size_t i = 0; i < download->count; i++) {
+                        if (download->transfer[i].result != CURLE_OK) {
+                                retval = -DM_FAIL;
+                                break;
+                        }
+                }
+        }
+
+out_multi_cleanup:
+        for (size_t i = 0; i < download->count; i++) {
+                struct dm_transfer *transfer = &download->transfer[i];
+
+                if (transfer->added) {
+                        curl_multi_remove_handle(multi, transfer->easy);
+                        transfer->added = false;
+                }
+
+                if (transfer->easy) {
+                        curl_easy_cleanup(transfer->easy);
+                        transfer->easy = NULL;
+                }
+
+                if (transfer->file) {
+                        fclose(transfer->file);
+                        transfer->file = NULL;
+                }
+        }
+
+        curl_multi_cleanup(multi);
+
+out_transfer_cleanup:
+        free(download->transfer);
+        download->transfer = NULL;
+
+out:
+        return retval;
+}
+
+int dm_parse_args(struct dm_context *ctx,
+                struct dm_download *download,
                 struct parg_state *ps,
                 int argc,
                 char *argv[],
@@ -379,7 +506,7 @@ int dm_parse_args(struct dm_context *dm_ctx,
 {
         int retval = -DM_FAIL;
 
-        if (!dm_ctx || !ps)
+        if (!ctx || !ps)
                 goto out;
 
         int opt;
@@ -392,7 +519,8 @@ int dm_parse_args(struct dm_context *dm_ctx,
                 {"version", PARG_NOARG, NULL, 'v'},
                 {"dir", PARG_REQARG, NULL, 'd'},
                 {"directory", PARG_REQARG, NULL, 'd'},
-                {"file", PARG_REQARG, NULL, 'f'}
+                {"file", PARG_REQARG, NULL, 'f'},
+                {"sync", PARG_NOARG, NULL, OPT_SYNC}
         };
 
         while ((opt = parg_getopt_long(ps,
@@ -425,8 +553,8 @@ int dm_parse_args(struct dm_context *dm_ctx,
                                         slash = true;
 
                                 if (slash) {
-                                        dm_ctx->dirpath = strdup(ps->optarg);
-                                        if (!dm_ctx->dirpath)
+                                        ctx->dirpath = strdup(ps->optarg);
+                                        if (!ctx->dirpath)
                                                 exit(EXIT_FAILURE);
                                         break;
                                 }
@@ -437,30 +565,34 @@ int dm_parse_args(struct dm_context *dm_ctx,
                                  */
                                 new_size = optarg_len + 2;
 
-                                dm_ctx->dirpath = malloc(new_size);
-                                if (!dm_ctx->dirpath)
+                                ctx->dirpath = malloc(new_size);
+                                if (!ctx->dirpath)
                                         exit(EXIT_FAILURE);
 
-                                memcpy(dm_ctx->dirpath, ps->optarg, optarg_len);
+                                memcpy(ctx->dirpath, ps->optarg, optarg_len);
 
-                                dm_ctx->dirpath[new_size - 2] = '/';
-                                dm_ctx->dirpath[new_size - 1] = '\0';
+                                ctx->dirpath[new_size - 2] = '/';
+                                ctx->dirpath[new_size - 1] = '\0';
 
                                 break;
                         case 'f':
-                                dm_ctx->input_method = INPUT_FILE;
+                                ctx->input_method = INPUT_FILE;
 
-                                dm_ctx->input_filepath = strdup(ps->optarg);
-                                if (!dm_ctx->input_filepath)
+                                ctx->input_filepath = strdup(ps->optarg);
+                                if (!ctx->input_filepath)
                                         exit(EXIT_FAILURE);
 
                                 break;
+                        case 'c':
+                                ctx->max_parallel = atoi(ps->optarg);
                         case ':': 
                                 LOG_ERROR_VA("'%c' option requires a value", ps->optopt); 
                                 exit(EXIT_FAILURE);
                         case '?': 
                                 LOG_ERROR_VA("unknown option: '%c'", ps->optopt);
                                 exit(EXIT_FAILURE);
+                        case OPT_SYNC:
+                                download->mode = DOWNLOAD_SYNC;
                         default:
                                 LOG_ERROR("unknown parsing error");
                                 exit(EXIT_FAILURE);
@@ -487,11 +619,11 @@ out:
         return retval;
 }
 
-int dm_validate_args(struct dm_context *dm_ctx, size_t arg_start_idx, int argc)
+int dm_validate_args(struct dm_context *ctx, size_t arg_start_idx, int argc)
 {
         int retval = -DM_FAIL;
 
-        if (arg_start_idx >= (size_t)argc && dm_ctx->input_method != INPUT_FILE) {
+        if (arg_start_idx >= (size_t)argc && ctx->input_method != INPUT_FILE) {
                 dm_log_help();
                 goto out;
         }
@@ -502,37 +634,37 @@ out:
         return retval;
 }
 
-int dm_input_cli(struct dm_download *dm_dl,
+int dm_input_cli(struct dm_download *download,
                 size_t arg_start_idx,
                 int argc,
                 char *argv[])
 {
         int retval = -DM_FAIL;
 
-        dm_dl->count = (size_t)argc - arg_start_idx;
+        download->count = (size_t)argc - arg_start_idx;
 
-        dm_dl->url = calloc(dm_dl->count, sizeof *dm_dl->url);
-        if (!dm_dl->url) {
+        download->url = calloc(download->count, sizeof *download->url);
+        if (!download->url) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        dm_dl->filename = calloc(dm_dl->count, sizeof *dm_dl->filename);
-        if (!dm_dl->filename) {
+        download->filename = calloc(download->count, sizeof *download->filename);
+        if (!download->filename) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        dm_dl->filepath = calloc(dm_dl->count, sizeof *dm_dl->filepath);
-        if (!dm_dl->filepath) {
+        download->filepath = calloc(download->count, sizeof *download->filepath);
+        if (!download->filepath) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        for (size_t i = 0; i < dm_dl->count; i++) {
-                dm_dl->url[i] = strdup(argv[arg_start_idx + i]);
+        for (size_t i = 0; i < download->count; i++) {
+                download->url[i] = strdup(argv[arg_start_idx + i]);
 
-                dm_dl->filename[i] = strdup(base_path(dm_dl->url[i]));
+                download->filename[i] = strdup(base_path(download->url[i]));
         }
 
         retval = 0;
@@ -541,8 +673,8 @@ out:
         return retval;
 }
 
-int dm_input_file(struct dm_context *dm_ctx,
-                struct dm_download *dm_dl,
+int dm_input_file(struct dm_context *ctx,
+                struct dm_download *download,
                 FILE *input_file)
 {
         int retval = -DM_FAIL;
@@ -550,58 +682,58 @@ int dm_input_file(struct dm_context *dm_ctx,
         char *temp;
         size_t url_cap = DYN_ARR_BASE_CAP;
 
-        dm_dl->url = calloc(url_cap, sizeof *dm_dl->url);
-        if (!dm_dl->url) {
+        download->url = calloc(url_cap, sizeof *download->url);
+        if (!download->url) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        dm_dl->filename = calloc(url_cap, sizeof *dm_dl->filename);
-        if (!dm_dl->filename) {
+        download->filename = calloc(url_cap, sizeof *download->filename);
+        if (!download->filename) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        dm_dl->filepath = calloc(url_cap, sizeof *dm_dl->filepath);
-        if (!dm_dl->filepath) {
+        download->filepath = calloc(url_cap, sizeof *download->filepath);
+        if (!download->filepath) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        while (fgets(dm_ctx->input_buf, INPUT_BUF_SIZE, input_file)) {
-                temp = strrchr(dm_ctx->input_buf, '\n');
+        while (fgets(ctx->input_buf, INPUT_BUF_SIZE, input_file)) {
+                temp = strrchr(ctx->input_buf, '\n');
                 *temp = '\0';
 
-                if (dm_dl->count >= url_cap) {
+                if (download->count >= url_cap) {
                         url_cap *= DYN_ARR_GROWTH_FACT;
 
-                        temp = realloc(dm_dl->url, url_cap * sizeof *dm_dl->url);
+                        temp = realloc(download->url, url_cap * sizeof *download->url);
                         if (!temp)
                                 goto out;
 
-                        dm_dl->url = (char**)temp;
+                        download->url = (char**)temp;
 
-                        temp = realloc(dm_dl->filename, url_cap * sizeof *dm_dl->filename);
+                        temp = realloc(download->filename, url_cap * sizeof *download->filename);
                         if (!temp)
                                 goto out;
 
-                        dm_dl->filename = (char**)temp;
+                        download->filename = (char**)temp;
 
-                        temp = realloc(dm_dl->filepath, url_cap * sizeof *dm_dl->filepath);
+                        temp = realloc(download->filepath, url_cap * sizeof *download->filepath);
                         if (!temp)
                                 goto out;
 
-                        dm_dl->filepath = (char**)temp;
+                        download->filepath = (char**)temp;
                 }
 
-                dm_dl->url[dm_dl->count] = strdup(dm_ctx->input_buf);
-                if (!dm_dl->url[dm_dl->count])
+                download->url[download->count] = strdup(ctx->input_buf);
+                if (!download->url[download->count])
                         goto out;
 
-                dm_dl->filename[dm_dl->count] = strdup(base_path(dm_dl->url[dm_dl->count]));
-                dm_dl->filepath[dm_dl->count] = dm_dl->filename[dm_dl->count];
+                download->filename[download->count] = strdup(base_path(download->url[download->count]));
+                download->filepath[download->count] = download->filename[download->count];
 
-                dm_dl->count++;
+                download->count++;
         }
 
         retval = DM_OK;
@@ -770,7 +902,8 @@ void dm_log_help(void)
         LOG("\t-f <file>: specify a file containing URI.");
 }
 
-void dm_log_download_progress(struct dm_download *dm_dl,
+void dm_log_download_progress(struct dm_download *download,
+                CURL *easy,
                 curl_off_t dltotal,
                 curl_off_t dlnow)
 {
@@ -788,10 +921,10 @@ void dm_log_download_progress(struct dm_download *dm_dl,
 
         CURLcode res_speed; 
 
-        if (!dm_dl)
+        if (!download)
                 goto out;
 
-        res_speed = curl_easy_getinfo(dm_dl->curl,
+        res_speed = curl_easy_getinfo(easy,
                         CURLINFO_SPEED_DOWNLOAD_T,
                         &dlspeed);
         if (res_speed != CURLE_OK)
@@ -810,11 +943,10 @@ void dm_log_download_progress(struct dm_download *dm_dl,
 
         if (dltotal <= 0) {
                 printf(ASCII_CLEAR_LINE
-                                "[%zu/%zu] %s [%.2f %s / %s] %.2f %s (%.2f %s)",
-                                dm_dl->idx + 1, dm_dl->count,
-                                dm_dl->current_filename,
+                                "[%zu/%zu] %s [%3.2f %s / unkown] %3.2f %s (%3.2f %s)",
+                                download->idx + 1, download->count,
+                                download->filename[download->idx],
                                 dlnow_conv, dlnow_unit,
-                                "unknown",
                                 dlspeed_conv, dlspeed_unit,
                                 dlspeed_bits_conv, dlspeed_bits_unit);
                 fflush(stdout);
@@ -842,9 +974,9 @@ void dm_log_download_progress(struct dm_download *dm_dl,
         dm_format_time(eta_seconds, time_buf, TIME_BUF_SIZE);
 
         printf(ASCII_CLEAR_LINE 
-                        "[%zu/%zu] %s [%.2f %s / %.2f %s] %d%% [%-*.*s] %.2f %s (%.2f %s) - %s ETA",
-                        dm_dl->idx + 1, dm_dl->count,
-                        dm_dl->current_filename,
+                        "[%zu/%zu] %s [%3.2f %s / %3.2f %s] %3d%% [%-*.*s] %3.2f %s (%3.2f %s) - %s ETA",
+                        download->idx + 1, download->count,
+                        download->filename[download->idx],
                         dlnow_conv, dlnow_unit,
                         dltotal_conv, dltotal_unit,
                         percent,

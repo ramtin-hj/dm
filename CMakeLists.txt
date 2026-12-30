@@ -37,7 +37,13 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
                 -Wnull-dereference
                 -Wformat=2
         )
-        target_link_libraries(dm PRIVATE m curl parg -fsanitize=address,undefined)
+        target_link_libraries(dm
+                PRIVATE
+                m
+                curl
+                parg
+                -fsanitize=address,undefined
+        )
 elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
         target_compile_options(dm
                 PRIVATE

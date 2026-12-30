@@ -8,12 +8,12 @@
 /* DM constants */
 #define VERSION_MAJOR   1
 #define VERSION_MINOR   0
-#define MAX_PARALLEL    10
 #define MIN_ARGC        2
-#define OPTION_STRING     ":vhd:f:"
+#define MAX_PARALLEL    10L
+#define OPTION_STRING   ":vhd:f:"
+#define OPT_SYNC        256
 
 /* Buffer sizes */
-#define ERR_BUF_SIZE    256 
 #define INPUT_BUF_SIZE  1024 
 #define TIME_BUF_SIZE   16 
 
@@ -88,39 +88,47 @@ struct dm_context  {
         int input_method;
         char input_buf[INPUT_BUF_SIZE];
         char *input_filepath, *dirpath;
+        size_t max_parallel;
 };
 
 struct dm_download {
         int mode;
-
-        CURL *curl;
-        FILE *file;
-
         size_t count, idx;
+        struct dm_transfer *transfer;
         char *server_filename;
         char **url, **filename, **filepath;
+};
 
-        const char *current_filename;
+struct dm_transfer {
+        struct dm_download *download;
+        size_t idx;
+
+        FILE *file;
+        CURL *easy;
+
+        char error[CURL_ERROR_SIZE];
+        CURLcode result;
+        bool added;
 };
 
 static const char *const size_unit[] = {
         "GiB",
         "MiB",
-        "KiB",
+        "kiB",
         "bytes"
 };
 
 static const char *const speed_unit[] = {
         "GiB/s",
         "MiB/s",
-        "KiB/s",
+        "kiB/s",
         "bytes/s"
 };
 
 static const char *const speed_unit_bits[] = {
         "Gbps",
         "Mbps",
-        "Kbps",
+        "kbps",
         "bits/s"
 };
 
@@ -133,31 +141,31 @@ size_t dm_header_cb(char *buffer,
                 void *userdata);
 size_t dm_data_cb(char *buffer, size_t size, size_t nmemb, void *userp);
 int dm_progress_cb(void *clientp,
-                curl_off_t dltotal,
-                curl_off_t dlnow,
+                curl_off_t downloadtotal,
+                curl_off_t downloadnow,
                 curl_off_t ultotal,
                 curl_off_t ulnow);
 int dm_context_init(struct dm_context *dm_ctx, int input_method);
 void dm_context_cleanup(struct dm_context *dm_ctx);
-int dm_download_init(struct dm_download *dm_dl, CURL *curl, int mode);
-void dm_download_cleanup(struct dm_download *dl);
-int dm_download_perform(struct dm_context *dm_ctx, struct dm_download *dm_dl);
-int dm_download_sync(struct dm_download *dm_dl,
-                const char *path,
-                const char *url);
-int dm_parse_args(struct dm_context *dm_ctx,
+int dm_download_init(struct dm_download *download, int mode);
+void dm_download_cleanup(struct dm_download *download);
+int dm_download_perform(struct dm_context *dm_ctx, struct dm_download *download);
+int dm_download_async(struct dm_download *download);
+int dm_download_sync(struct dm_download *download);
+int dm_parse_args(struct dm_context *ctx,
+                struct dm_download *download,
                 struct parg_state *ps,
                 int argc,
                 char *argv[],
                 const char *optstr);
 int dm_validate_argc(int argc);
 int dm_validate_args(struct dm_context *dm_ctx, size_t arg_start_idx, int argc);
-int dm_input_cli(struct dm_download *dm_dl,
+int dm_input_cli(struct dm_download *download,
                 size_t arg_start_idx,
                 int argc,
                 char *argv[]);
 int dm_input_file(struct dm_context *dm_ctx,
-                struct dm_download *dm_dl,
+                struct dm_download *download,
                 FILE *input_file);
 int dm_conv_size(double *size, const char **unit);
 int dm_conv_speed(double *speed, const char **unit);
@@ -165,7 +173,8 @@ void dm_format_time(unsigned long seconds, char *buf, size_t buf_size);
 void dm_log_version(void);
 void dm_log_usage(void);
 void dm_log_help(void);
-void dm_log_download_progress(struct dm_download *dm_dl,
+void dm_log_download_progress(struct dm_download *download,
+                CURL *easy,
                 curl_off_t dltotal,
                 curl_off_t dlnow);
 #endif
