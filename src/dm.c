@@ -1,17 +1,17 @@
 #include "dm.h"
 #include "log.h"
-#include "ascii.h"
 #include "util.h"
-#include <curl/easy.h>
-#include <curl/multi.h>
+#include "ascii.h"
 #include <math.h>
 #include <errno.h>
-#include <stddef.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
 #include <curl/curl.h>
+#include <curl/easy.h>
+#include <curl/multi.h>
 #include <parg/parg.h>
 
 char time_buf[TIME_BUF_SIZE];
@@ -26,7 +26,7 @@ int main(int argc, char *argv[])
 
         FILE *input_file = NULL;
 
-        CURLcode res_init, res_setopt;
+        CURLcode res_init;
 
         struct dm_context ctx;
         struct dm_download download;
@@ -50,7 +50,8 @@ int main(int argc, char *argv[])
         if (res_init != CURLE_OK)
                 goto out_dm_cleanup;
 
-        dm_download_init(&download, DOWNLOAD_ASYNC);
+        if (dm_download_init(&download, DOWNLOAD_ASYNC) != DM_OK)
+                goto out_curl_cleanup;
 
         if (ctx.input_method == INPUT_CLI) {
                 if (dm_input_cli(&download, (size_t)ps.optind, argc, argv) != DM_OK)
@@ -71,8 +72,8 @@ int main(int argc, char *argv[])
 
         if (dm_download_perform(&ctx, &download) != DM_OK) {
                 LOG_ERROR_VA("download %zu out of %zu failed: %s",
-                                download.idx + 1,
-                                download.count,
+                                download.transfer->idx + 1,
+                                download.transfer_count,
                                 err_buf);
                 goto out_dl_cleanup;
         }
@@ -129,9 +130,11 @@ int dm_progress_cb(void *clientp,
                 curl_off_t ulnow)
 {
         struct dm_transfer *transfer = clientp;
-
         if (!transfer)
                 return 0;
+
+        (void)ultotal;
+        (void)ulnow;
 
         dm_log_download_progress(transfer->download,
                         transfer->easy,
@@ -183,8 +186,8 @@ int dm_download_init(struct dm_download *download, int mode)
                 goto out;
 
         download->mode = mode;
-        download->count = 0;
-        download->idx = 0;
+        download->transfer_count = 0;
+        download->transfer->idx = 0;
         download->server_filename = NULL;
         download->url = NULL;
         download->filename = NULL;
@@ -198,17 +201,17 @@ out:
 
 void dm_download_cleanup(struct dm_download *download)
 {
-        for (size_t i = 0; i < download->count; i++)
+        for (size_t i = 0; i < download->transfer_count; i++)
                 free(download->filepath[i]);
 
         free(download->filepath);
 
-        for (size_t i = 0; i < download->count; i++)
+        for (size_t i = 0; i < download->transfer_count; i++)
                 free(download->filename[i]);
 
         free(download->filename);
 
-        for (size_t i = 0; i < download->count; i++)
+        for (size_t i = 0; i < download->transfer_count; i++)
                 free(download->url[i]);
 
         free(download->url);
@@ -221,7 +224,7 @@ int dm_download_perform(struct dm_context *ctx, struct dm_download *download)
         size_t size;
         char *temp;
 
-        for (size_t i = 0; i < download->count; i++) {
+        for (size_t i = 0; i < download->transfer_count; i++) {
                 const char *dir = ctx->dirpath ? ctx->dirpath : "";
 
                 size = strlen(dir) + strlen(download->filename[i]) + 1;
@@ -243,7 +246,7 @@ int dm_download_perform(struct dm_context *ctx, struct dm_download *download)
                         goto out;
         }
 
-        for (size_t i = 0; i < download->count; i++) {
+        for (size_t i = 0; i < download->transfer_count; i++) {
                 if (download->server_filename) {
                         if (strcmp(download->filename[i], download->server_filename) != 0) {
                                 size = strlen(ctx->dirpath) + strlen(download->server_filename) + 1;
@@ -293,7 +296,7 @@ static CURLcode dm_configure_easy(struct dm_transfer *transfer)
         SETOPT(CURLOPT_XFERINFOFUNCTION, dm_progress_cb);
         SETOPT(CURLOPT_XFERINFODATA, transfer);
 
-        SETOPT(CURLOPT_NOPROGRESS, !PROGRESS_BAR_FLAG);
+        SETOPT(CURLOPT_NOPROGRESS, (long)!PROGRESS_BAR_FLAG);
         SETOPT(CURLOPT_LOW_SPEED_LIMIT, LOW_SPEED_LIMIT_FLAG);
         SETOPT(CURLOPT_LOW_SPEED_TIME, LOW_SPEED_TIME_FLAG);
         SETOPT(CURLOPT_FOLLOWLOCATION, FOLLOWLOCATION_FLAG);
@@ -313,7 +316,7 @@ int dm_download_sync(struct dm_download *download)
 
         struct dm_transfer transfer = {0};
 
-        if (!download || !download->count)
+        if (!download || !download->transfer_count)
                 goto out;
 
         transfer.download = download;
@@ -322,7 +325,7 @@ int dm_download_sync(struct dm_download *download)
         if (!transfer.easy)
                 goto out;
 
-        for (size_t i = 0; i < download->count; i++) {
+        for (size_t i = 0; i < download->transfer_count; i++) {
                 transfer.idx = i;
 
                 transfer.file = fopen(download->filepath[i],
@@ -368,12 +371,12 @@ int dm_download_async(struct dm_download *download)
         CURLMcode res_multi;
 
         int still_running = 0;
-        int completed = 0;
+        size_t completed = 0;
 
-        if (!download || !download->count)
+        if (!download || !download->transfer_count)
                 goto out;
 
-        download->transfer = calloc(download->count,
+        download->transfer = calloc(download->transfer_count,
                         sizeof *download->transfer);
         if (!download->transfer)
                 goto out;
@@ -382,12 +385,7 @@ int dm_download_async(struct dm_download *download)
         if (!multi)
                 goto out_transfer_cleanup;
 
-        res_multi = curl_multi_setopt(multi,
-                        CURLMOPT_MAXCONNECTS, MAX_PARALLEL);
-        if (res_multi != CURLM_OK)
-                goto out_multi_cleanup;
-
-        for (size_t i = 0; i < download->count; i++) {
+        for (size_t i = 0; i < download->transfer_count; i++) {
                 struct dm_transfer *transfer = &download->transfer[i];
 
                 transfer->download = download;
@@ -443,7 +441,7 @@ int dm_download_async(struct dm_download *download)
                 if (msg->msg != CURLMSG_DONE)
                         continue;
 
-                for (size_t i = 0; i < download->count; i++) {
+                for (size_t i = 0; i < download->transfer_count; i++) {
                         struct dm_transfer *transfer =
                                 &download->transfer[i];
 
@@ -456,10 +454,10 @@ int dm_download_async(struct dm_download *download)
                 }
         }
 
-        if (completed == download->count) {
+        if (completed == download->transfer_count) {
                 retval = DM_OK;
 
-                for (size_t i = 0; i < download->count; i++) {
+                for (size_t i = 0; i < download->transfer_count; i++) {
                         if (download->transfer[i].result != CURLE_OK) {
                                 retval = -DM_FAIL;
                                 break;
@@ -468,7 +466,7 @@ int dm_download_async(struct dm_download *download)
         }
 
 out_multi_cleanup:
-        for (size_t i = 0; i < download->count; i++) {
+        for (size_t i = 0; i < download->transfer_count; i++) {
                 struct dm_transfer *transfer = &download->transfer[i];
 
                 if (transfer->added) {
@@ -583,16 +581,15 @@ int dm_parse_args(struct dm_context *ctx,
                                         exit(EXIT_FAILURE);
 
                                 break;
-                        case 'c':
-                                ctx->max_parallel = atoi(ps->optarg);
+                        case OPT_SYNC:
+                                download->mode = DOWNLOAD_SYNC;
+                                break;
                         case ':': 
                                 LOG_ERROR_VA("'%c' option requires a value", ps->optopt); 
                                 exit(EXIT_FAILURE);
                         case '?': 
                                 LOG_ERROR_VA("unknown option: '%c'", ps->optopt);
                                 exit(EXIT_FAILURE);
-                        case OPT_SYNC:
-                                download->mode = DOWNLOAD_SYNC;
                         default:
                                 LOG_ERROR("unknown parsing error");
                                 exit(EXIT_FAILURE);
@@ -641,27 +638,27 @@ int dm_input_cli(struct dm_download *download,
 {
         int retval = -DM_FAIL;
 
-        download->count = (size_t)argc - arg_start_idx;
+        download->transfer_count = (size_t)argc - arg_start_idx;
 
-        download->url = calloc(download->count, sizeof *download->url);
+        download->url = calloc(download->transfer_count, sizeof *download->url);
         if (!download->url) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        download->filename = calloc(download->count, sizeof *download->filename);
+        download->filename = calloc(download->transfer_count, sizeof *download->filename);
         if (!download->filename) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        download->filepath = calloc(download->count, sizeof *download->filepath);
+        download->filepath = calloc(download->transfer_count, sizeof *download->filepath);
         if (!download->filepath) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        for (size_t i = 0; i < download->count; i++) {
+        for (size_t i = 0; i < download->transfer_count; i++) {
                 download->url[i] = strdup(argv[arg_start_idx + i]);
 
                 download->filename[i] = strdup(base_path(download->url[i]));
@@ -704,7 +701,7 @@ int dm_input_file(struct dm_context *ctx,
                 temp = strrchr(ctx->input_buf, '\n');
                 *temp = '\0';
 
-                if (download->count >= url_cap) {
+                if (download->transfer_count >= url_cap) {
                         url_cap *= DYN_ARR_GROWTH_FACT;
 
                         temp = realloc(download->url, url_cap * sizeof *download->url);
@@ -726,14 +723,14 @@ int dm_input_file(struct dm_context *ctx,
                         download->filepath = (char**)temp;
                 }
 
-                download->url[download->count] = strdup(ctx->input_buf);
-                if (!download->url[download->count])
+                download->url[download->transfer_count] = strdup(ctx->input_buf);
+                if (!download->url[download->transfer_count])
                         goto out;
 
-                download->filename[download->count] = strdup(base_path(download->url[download->count]));
-                download->filepath[download->count] = download->filename[download->count];
+                download->filename[download->transfer_count] = strdup(base_path(download->url[download->transfer_count]));
+                download->filepath[download->transfer_count] = download->filename[download->transfer_count];
 
-                download->count++;
+                download->transfer_count++;
         }
 
         retval = DM_OK;
@@ -900,6 +897,8 @@ void dm_log_help(void)
         LOG("\t-h: display this help message.");
         LOG("\t-d <path>: specify a directory (does not create the directory!).");
         LOG("\t-f <file>: specify a file containing URI.");
+        putc('\n', stdout);
+        LOG("\t--sync: use synchronous downloads.");
 }
 
 void dm_log_download_progress(struct dm_download *download,
@@ -944,8 +943,8 @@ void dm_log_download_progress(struct dm_download *download,
         if (dltotal <= 0) {
                 printf(ASCII_CLEAR_LINE
                                 "[%zu/%zu] %s [%3.2f %s / unkown] %3.2f %s (%3.2f %s)",
-                                download->idx + 1, download->count,
-                                download->filename[download->idx],
+                                download->transfer->idx + 1, download->transfer_count,
+                                download->filename[download->transfer->idx],
                                 dlnow_conv, dlnow_unit,
                                 dlspeed_conv, dlspeed_unit,
                                 dlspeed_bits_conv, dlspeed_bits_unit);
@@ -975,8 +974,8 @@ void dm_log_download_progress(struct dm_download *download,
 
         printf(ASCII_CLEAR_LINE 
                         "[%zu/%zu] %s [%3.2f %s / %3.2f %s] %3d%% [%-*.*s] %3.2f %s (%3.2f %s) - %s ETA",
-                        download->idx + 1, download->count,
-                        download->filename[download->idx],
+                        download->transfer->idx + 1, download->transfer_count,
+                        download->filename[download->transfer->idx],
                         dlnow_conv, dlnow_unit,
                         dltotal_conv, dltotal_unit,
                         percent,
@@ -985,7 +984,6 @@ void dm_log_download_progress(struct dm_download *download,
                         dlspeed_bits_conv, dlspeed_bits_unit,
                         time_buf);
         fflush(stdout);
-
 out:
         return;
 }

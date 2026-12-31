@@ -7,9 +7,8 @@
 
 /* DM constants */
 #define VERSION_MAJOR   1
-#define VERSION_MINOR   0
+#define VERSION_MINOR   1
 #define MIN_ARGC        2
-#define MAX_PARALLEL    10L
 #define OPTION_STRING   ":vhd:f:"
 #define OPT_SYNC        256
 
@@ -93,7 +92,7 @@ struct dm_context  {
 
 struct dm_download {
         int mode;
-        size_t count, idx;
+        size_t transfer_count;
         struct dm_transfer *transfer;
         char *server_filename;
         char **url, **filename, **filepath;
