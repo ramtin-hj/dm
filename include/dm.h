@@ -85,21 +85,28 @@ enum bits_unit_idx {
 
 struct dm_context  {
         int input_method;
+
         char input_buf[INPUT_BUF_SIZE];
         char *input_filepath, *dirpath;
-        size_t max_parallel;
 };
 
 struct dm_download {
         int mode;
-        size_t transfer_count;
-        struct dm_transfer *transfer;
+
         char *server_filename;
         char **url, **filename, **filepath;
+
+        size_t download_count, transfer_count;
+        struct dm_transfer *transfer;
+
+        bool log_anchor_saved;
+};
+
+struct dm_transfer_stats {
+        curl_off_t dltotal, dlnow, dlspeed;
 };
 
 struct dm_transfer {
-        struct dm_download *download;
         size_t idx;
 
         FILE *file;
@@ -107,7 +114,10 @@ struct dm_transfer {
 
         char error[CURL_ERROR_SIZE];
         CURLcode result;
-        bool added;
+        bool added, log_rendered, update_log;
+
+        struct dm_download *download;
+        struct dm_transfer_stats stats;
 };
 
 static const char *const size_unit[] = {
@@ -146,7 +156,7 @@ int dm_progress_cb(void *clientp,
                 curl_off_t ulnow);
 int dm_context_init(struct dm_context *dm_ctx, int input_method);
 void dm_context_cleanup(struct dm_context *dm_ctx);
-int dm_download_init(struct dm_download *download, int mode);
+int dm_download_init(struct dm_download *download);
 void dm_download_cleanup(struct dm_download *download);
 int dm_download_perform(struct dm_context *dm_ctx, struct dm_download *download);
 int dm_download_async(struct dm_download *download);
@@ -172,8 +182,5 @@ void dm_format_time(unsigned long seconds, char *buf, size_t buf_size);
 void dm_log_version(void);
 void dm_log_usage(void);
 void dm_log_help(void);
-void dm_log_download_progress(struct dm_download *download,
-                CURL *easy,
-                curl_off_t dltotal,
-                curl_off_t dlnow);
+void dm_log_download_progress(struct dm_download *download);
 #endif

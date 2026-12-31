@@ -37,45 +37,51 @@ int main(int argc, char *argv[])
         if (dm_context_init(&ctx, INPUT_CLI) != DM_OK)
                 goto out;
 
+        if (dm_download_init(&download) != DM_OK)
+                goto out_ctx_cleanup;
+
         if (dm_validate_argc(argc) != DM_OK)
-                goto out;
+                goto out_dl_cleanup;
 
         parg_init(&ps);
 
         dm_parse_args(&ctx, &download, &ps, optend, argv, OPTION_STRING);
         if (dm_validate_args(&ctx, (size_t)ps.optind, argc) != DM_OK)
-                goto out_dm_cleanup;
+                goto out_dl_cleanup;
 
         res_init = curl_global_init(CURL_GLOBAL_ALL);
         if (res_init != CURLE_OK)
-                goto out_dm_cleanup;
-
-        if (dm_download_init(&download, DOWNLOAD_ASYNC) != DM_OK)
-                goto out_curl_cleanup;
+                goto out_dl_cleanup;
 
         if (ctx.input_method == INPUT_CLI) {
                 if (dm_input_cli(&download, (size_t)ps.optind, argc, argv) != DM_OK)
-                        goto out_dl_cleanup;
+                        goto out_curl_cleanup;
         } else {
                 input_file = fopen(ctx.input_filepath, FILE_MODE_READ_BINARY);
                 if (!input_file) {
                         LOG_FATAL(strerror(errno));
-                        goto out_dl_cleanup;
+                        goto out_curl_cleanup;
                 }
 
                 if (dm_input_file(&ctx, &download, input_file) != DM_OK)
-                        goto out_dl_cleanup;
+                        goto out_curl_cleanup;
 
                 if (input_file)
                         fclose(input_file);
         }
 
         if (dm_download_perform(&ctx, &download) != DM_OK) {
-                LOG_ERROR_VA("download %zu out of %zu failed: %s",
-                                download.transfer->idx + 1,
-                                download.transfer_count,
-                                err_buf);
-                goto out_dl_cleanup;
+                if (download.transfer)
+                        LOG_ERROR_VA("download %zu out of %zu failed: %s",
+                                        download.transfer->idx + 1,
+                                        download.download_count,
+                                        err_buf);
+                goto out_curl_cleanup;
+        }
+
+        if (download.mode == DOWNLOAD_ASYNC) {
+                printf("\033[u");
+                printf("\033[%zuB\r", download.transfer_count - 1);
         }
 
         /*
@@ -87,11 +93,11 @@ int main(int argc, char *argv[])
 
         retval = EXIT_SUCCESS;
 
-out_dl_cleanup:
-        dm_download_cleanup(&download);
 out_curl_cleanup:
         curl_global_cleanup();
-out_dm_cleanup:
+out_dl_cleanup:
+        dm_download_cleanup(&download);
+out_ctx_cleanup:
         dm_context_cleanup(&ctx);
 out:
         return retval;
@@ -129,6 +135,7 @@ int dm_progress_cb(void *clientp,
                 curl_off_t ultotal,
                 curl_off_t ulnow)
 {
+        struct dm_download *download;
         struct dm_transfer *transfer = clientp;
         if (!transfer)
                 return 0;
@@ -136,10 +143,16 @@ int dm_progress_cb(void *clientp,
         (void)ultotal;
         (void)ulnow;
 
-        dm_log_download_progress(transfer->download,
-                        transfer->easy,
-                        dltotal,
-                        dlnow);
+        transfer->stats.dltotal = dltotal;
+        transfer->stats.dlnow = dlnow;
+        curl_easy_getinfo(transfer->easy,
+                        CURLINFO_SPEED_DOWNLOAD_T,
+                        &transfer->stats.dlspeed);
+        transfer->update_log = true;
+
+        download = transfer->download;
+
+        dm_log_download_progress(download);
 
         return 0;
 }
@@ -178,20 +191,21 @@ void dm_context_cleanup(struct dm_context *ctx)
         free(ctx->dirpath);
 }
 
-int dm_download_init(struct dm_download *download, int mode)
+int dm_download_init(struct dm_download *download)
 {
         int retval = -DM_FAIL;
 
         if (!download)
                 goto out;
 
-        download->mode = mode;
-        download->transfer_count = 0;
-        download->transfer->idx = 0;
-        download->server_filename = NULL;
+        download->mode = DOWNLOAD_ASYNC;
         download->url = NULL;
         download->filename = NULL;
         download->filepath = NULL;
+        download->server_filename = NULL;
+        download->download_count = 0;
+        download->transfer = NULL;
+        download->log_anchor_saved = false;
 
         retval = DM_OK;
 
@@ -201,17 +215,17 @@ out:
 
 void dm_download_cleanup(struct dm_download *download)
 {
-        for (size_t i = 0; i < download->transfer_count; i++)
+        for (size_t i = 0; i < download->download_count; i++)
                 free(download->filepath[i]);
 
         free(download->filepath);
 
-        for (size_t i = 0; i < download->transfer_count; i++)
+        for (size_t i = 0; i < download->download_count; i++)
                 free(download->filename[i]);
 
         free(download->filename);
 
-        for (size_t i = 0; i < download->transfer_count; i++)
+        for (size_t i = 0; i < download->download_count; i++)
                 free(download->url[i]);
 
         free(download->url);
@@ -224,7 +238,7 @@ int dm_download_perform(struct dm_context *ctx, struct dm_download *download)
         size_t size;
         char *temp;
 
-        for (size_t i = 0; i < download->transfer_count; i++) {
+        for (size_t i = 0; i < download->download_count; i++) {
                 const char *dir = ctx->dirpath ? ctx->dirpath : "";
 
                 size = strlen(dir) + strlen(download->filename[i]) + 1;
@@ -246,7 +260,7 @@ int dm_download_perform(struct dm_context *ctx, struct dm_download *download)
                         goto out;
         }
 
-        for (size_t i = 0; i < download->transfer_count; i++) {
+        for (size_t i = 0; i < download->download_count; i++) {
                 if (download->server_filename) {
                         if (strcmp(download->filename[i], download->server_filename) != 0) {
                                 size = strlen(ctx->dirpath) + strlen(download->server_filename) + 1;
@@ -314,50 +328,59 @@ int dm_download_sync(struct dm_download *download)
         int retval = -DM_FAIL;
         CURLcode res;
 
-        struct dm_transfer transfer = {0};
+        struct dm_transfer *transfer;
 
-        if (!download || !download->transfer_count)
+        if (!download || !download->download_count)
                 goto out;
 
-        transfer.download = download;
-        transfer.easy = curl_easy_init();
-
-        if (!transfer.easy)
+        download->transfer_count = 1;
+        download->transfer = calloc(download->transfer_count, sizeof *download->transfer);
+        if (!download->transfer)
                 goto out;
 
-        for (size_t i = 0; i < download->transfer_count; i++) {
-                transfer.idx = i;
+        transfer = download->transfer;
+        transfer->easy = curl_easy_init();
+        if (!transfer->easy)
+                goto out_transfer_cleanup;
 
-                transfer.file = fopen(download->filepath[i],
+        transfer->download = download;
+        transfer->log_rendered = false;
+
+        for (size_t i = 0; i < download->download_count; i++) {
+                transfer->idx = i;
+
+                transfer->file = fopen(download->filepath[i],
                                 FILE_MODE_WRITE_BINARY);
-                if (!transfer.file) {
-                        snprintf(transfer.error, sizeof transfer.error,
+                if (!transfer->file) {
+                        snprintf(transfer->error, sizeof transfer->error,
                                         "%s", strerror(errno));
                         goto out_curl_cleanup;
                 }
 
-                res = dm_configure_easy(&transfer);
+                res = dm_configure_easy(transfer);
                 if (res != CURLE_OK)
                         goto out_file_cleanup;
 
-                transfer.result = curl_easy_perform(transfer.easy);
+                transfer->result = curl_easy_perform(transfer->easy);
 
-                fclose(transfer.file);
-                transfer.file = NULL;
+                fclose(transfer->file);
+                transfer->file = NULL;
 
-                if (transfer.result != CURLE_OK)
+                if (transfer->result != CURLE_OK)
                         goto out_curl_cleanup;
         }
 
         retval = DM_OK;
 
 out_file_cleanup:
-        if (transfer.file)
-                fclose(transfer.file);
-
+        if (transfer->file)
+                fclose(transfer->file);
 out_curl_cleanup:
-        curl_easy_cleanup(transfer.easy);
-
+        curl_easy_cleanup(transfer->easy);
+out_transfer_cleanup:
+        free(transfer);
+        transfer = NULL;
+        download->transfer = NULL;
 out:
         return retval;
 }
@@ -365,17 +388,20 @@ out:
 int dm_download_async(struct dm_download *download)
 {
         int retval = -DM_FAIL;
-        CURLcode res;
+        int numfds, msgs_left;
 
         CURLM *multi = NULL;
+        CURLMsg *msg;
+        CURLcode res;
         CURLMcode res_multi;
 
         int still_running = 0;
         size_t completed = 0;
 
-        if (!download || !download->transfer_count)
+        if (!download || !download->download_count)
                 goto out;
 
+        download->transfer_count = download->download_count;
         download->transfer = calloc(download->transfer_count,
                         sizeof *download->transfer);
         if (!download->transfer)
@@ -388,13 +414,13 @@ int dm_download_async(struct dm_download *download)
         for (size_t i = 0; i < download->transfer_count; i++) {
                 struct dm_transfer *transfer = &download->transfer[i];
 
+                transfer->log_rendered = false;
                 transfer->download = download;
                 transfer->idx = i;
 
                 transfer->easy = curl_easy_init();
                 if (!transfer->easy)
                         goto out_multi_cleanup;
-
                 transfer->file = fopen(download->filepath[i],
                                 FILE_MODE_WRITE_BINARY);
                 if (!transfer->file) {
@@ -416,42 +442,36 @@ int dm_download_async(struct dm_download *download)
                 transfer->added = true;
         }
 
-        res_multi = curl_multi_perform(multi, &still_running);
-        if (res_multi != CURLM_OK)
-                goto out_multi_cleanup;
+        for (;;) {
+                res_multi = curl_multi_perform(multi,
+                                &still_running);
+                if (res_multi != CURLM_OK)
+                        goto out_multi_cleanup;
 
-        while (still_running) {
-                int numfds;
+                while ((msg = curl_multi_info_read(multi, &msgs_left))) {
+                        if (msg->msg != CURLMSG_DONE)
+                                continue;
+
+                        for (size_t i = 0; i < download->transfer_count; i++) {
+                                struct dm_transfer *transfer =
+                                        &download->transfer[i];
+
+                                if (transfer->easy != msg->easy_handle)
+                                        continue;
+
+                                transfer->result = msg->data.result;
+                                completed++;
+                                break;
+                        }
+                }
+
+                if (!still_running)
+                        break;
 
                 res_multi = curl_multi_poll(multi,
                                 NULL, 0, 1000, &numfds);
                 if (res_multi != CURLM_OK)
                         goto out_multi_cleanup;
-
-                res_multi = curl_multi_perform(multi,
-                                &still_running);
-                if (res_multi != CURLM_OK)
-                        goto out_multi_cleanup;
-        }
-
-        int msgs_left;
-        CURLMsg *msg;
-
-        while ((msg = curl_multi_info_read(multi, &msgs_left))) {
-                if (msg->msg != CURLMSG_DONE)
-                        continue;
-
-                for (size_t i = 0; i < download->transfer_count; i++) {
-                        struct dm_transfer *transfer =
-                                &download->transfer[i];
-
-                        if (transfer->easy != msg->easy_handle)
-                                continue;
-
-                        transfer->result = msg->data.result;
-                        completed++;
-                        break;
-                }
         }
 
         if (completed == download->transfer_count) {
@@ -638,27 +658,27 @@ int dm_input_cli(struct dm_download *download,
 {
         int retval = -DM_FAIL;
 
-        download->transfer_count = (size_t)argc - arg_start_idx;
+        download->download_count = (size_t)argc - arg_start_idx;
 
-        download->url = calloc(download->transfer_count, sizeof *download->url);
+        download->url = calloc(download->download_count, sizeof *download->url);
         if (!download->url) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        download->filename = calloc(download->transfer_count, sizeof *download->filename);
+        download->filename = calloc(download->download_count, sizeof *download->filename);
         if (!download->filename) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        download->filepath = calloc(download->transfer_count, sizeof *download->filepath);
+        download->filepath = calloc(download->download_count, sizeof *download->filepath);
         if (!download->filepath) {
                 LOG_FATAL(strerror(errno));
                 goto out;
         }
 
-        for (size_t i = 0; i < download->transfer_count; i++) {
+        for (size_t i = 0; i < download->download_count; i++) {
                 download->url[i] = strdup(argv[arg_start_idx + i]);
 
                 download->filename[i] = strdup(base_path(download->url[i]));
@@ -701,7 +721,7 @@ int dm_input_file(struct dm_context *ctx,
                 temp = strrchr(ctx->input_buf, '\n');
                 *temp = '\0';
 
-                if (download->transfer_count >= url_cap) {
+                if (download->download_count >= url_cap) {
                         url_cap *= DYN_ARR_GROWTH_FACT;
 
                         temp = realloc(download->url, url_cap * sizeof *download->url);
@@ -723,14 +743,14 @@ int dm_input_file(struct dm_context *ctx,
                         download->filepath = (char**)temp;
                 }
 
-                download->url[download->transfer_count] = strdup(ctx->input_buf);
-                if (!download->url[download->transfer_count])
+                download->url[download->download_count] = strdup(ctx->input_buf);
+                if (!download->url[download->download_count])
                         goto out;
 
-                download->filename[download->transfer_count] = strdup(base_path(download->url[download->transfer_count]));
-                download->filepath[download->transfer_count] = download->filename[download->transfer_count];
+                download->filename[download->download_count] = strdup(base_path(download->url[download->download_count]));
+                download->filepath[download->download_count] = download->filename[download->download_count];
 
-                download->transfer_count++;
+                download->download_count++;
         }
 
         retval = DM_OK;
@@ -901,89 +921,141 @@ void dm_log_help(void)
         LOG("\t--sync: use synchronous downloads.");
 }
 
-void dm_log_download_progress(struct dm_download *download,
-                CURL *easy,
-                curl_off_t dltotal,
-                curl_off_t dlnow)
+static void dm_log_position_row(size_t row)
 {
-        curl_off_t dlspeed;
+        printf("\033[u\r");
 
-        double dlnow_conv, dltotal_conv, dlspeed_conv, dlspeed_bits_conv;
-        const char *dlnow_unit, *dlspeed_unit, *dlspeed_bits_unit, *dltotal_unit;
+        if (row > 0)
+                printf("\033[%zuB", row);
 
-        unsigned long dlremaining = 0;
-        unsigned long eta_seconds = 0;
+        printf(ASCII_CLEAR_LINE);
+}
 
-        double progress = 0;
-        int percent = 0;
-        int progress_len = 0;
+void dm_log_download_progress(struct dm_download *download)
+{
+        struct dm_transfer *transfer;
+        const struct dm_transfer_stats *stats;
 
-        CURLcode res_speed; 
+        double dlnow_conv, dltotal_conv;
+        double dlspeed_conv, dlspeed_bits_conv;
 
-        if (!download)
-                goto out;
+        const char *dlnow_unit, *dltotal_unit;
+        const char *dlspeed_unit, *dlspeed_bits_unit;
 
-        res_speed = curl_easy_getinfo(easy,
-                        CURLINFO_SPEED_DOWNLOAD_T,
-                        &dlspeed);
-        if (res_speed != CURLE_OK)
-                goto out;
+        unsigned long dlremaining, eta_seconds;
 
-        dlnow_conv = (double)dlnow;
-        dlspeed_conv = (double)dlspeed;
-        dlspeed_bits_conv = (double)dlspeed * BITS_PER_BYTE; 
+        double progress;
+        int percent, progress_len;
+        size_t row;
 
-        if (dm_size_unit(&dlnow_conv, &dlnow_unit) != DM_OK)
-                goto out;
-        if (dm_speed_unit(&dlspeed_conv, &dlspeed_unit) != DM_OK)
-                goto out;
-        if (dm_speed_unit_bits(&dlspeed_bits_conv, &dlspeed_bits_unit) != DM_OK)
-                goto out;
+        if (!download || !download->transfer)
+                return;
 
-        if (dltotal <= 0) {
-                printf(ASCII_CLEAR_LINE
-                                "[%zu/%zu] %s [%3.2f %s / unkown] %3.2f %s (%3.2f %s)",
-                                download->transfer->idx + 1, download->transfer_count,
-                                download->filename[download->transfer->idx],
-                                dlnow_conv, dlnow_unit,
-                                dlspeed_conv, dlspeed_unit,
-                                dlspeed_bits_conv, dlspeed_bits_unit);
-                fflush(stdout);
-                goto out;
-        }
+        for (size_t i = 0; i < download->transfer_count; i++) {
+                transfer = &download->transfer[i];
 
-        dltotal_conv = (double)dltotal;
+                if (!transfer->update_log && transfer->log_rendered)
+                        continue;
 
-        if (dm_size_unit(&dltotal_conv, &dltotal_unit) != DM_OK)
-                goto out; 
+                stats = &transfer->stats;
 
+                dlnow_conv = (double)stats->dlnow;
+                dlspeed_conv = (double)stats->dlspeed;
+                dlspeed_bits_conv = (double)stats->dlspeed * BITS_PER_BYTE;
 
-        if (dltotal != 0L) {
-                progress = (double)dlnow / (double)dltotal;
+                if (dm_size_unit(&dlnow_conv, &dlnow_unit) != DM_OK)
+                        continue;
+
+                if (dm_speed_unit(&dlspeed_conv, &dlspeed_unit) != DM_OK)
+                        continue;
+
+                if (dm_speed_unit_bits(&dlspeed_bits_conv,
+                                        &dlspeed_bits_unit) != DM_OK)
+                        continue;
+
+                /*
+                 * Synchronous downloads share one row.
+                 * Asynchronous downloads receive one row per transfer.
+                 */
+                row = download->mode == DOWNLOAD_SYNC
+                        ? 0
+                        : transfer->idx;
+
+                if (stats->dltotal <= 0) {
+                        if (!download->log_anchor_saved) {
+                                printf("\033[s");
+                                download->log_anchor_saved = true;
+                        }
+
+                        if (!transfer->log_rendered)
+                                transfer->log_rendered = true;
+
+                        dm_log_position_row(row);
+
+                        printf("[%zu/%zu] %s [%3.2f %s / unknown] "
+                                        "%3.2f %s (%3.2f %s)",
+                                        transfer->idx + 1,
+                                        download->download_count,
+                                        download->filename[transfer->idx],
+                                        dlnow_conv, dlnow_unit,
+                                        dlspeed_conv, dlspeed_unit,
+                                        dlspeed_bits_conv, dlspeed_bits_unit);
+
+                        transfer->update_log = false;
+                        continue;
+                }
+
+                dltotal_conv = (double)stats->dltotal;
+
+                if (dm_size_unit(&dltotal_conv, &dltotal_unit) != DM_OK)
+                        continue;
+
+                progress = (double)stats->dlnow / (double)stats->dltotal;
+
+                if (progress < 0.0)
+                        progress = 0.0;
+                else if (progress > 1.0)
+                        progress = 1.0;
+
                 percent = (int)round(progress * 100.0);
                 progress_len = (int)round(progress * (double)dlstr_len);
+
+                dlremaining = 0;
+                eta_seconds = 0;
+
+                if (stats->dlnow <= stats->dltotal) {
+                        dlremaining = (unsigned long)
+                                (stats->dltotal - stats->dlnow);
+
+                        if (stats->dlspeed > 0)
+                                eta_seconds = dlremaining /
+                                        (unsigned long)stats->dlspeed;
+                }
+
+                dm_format_time(eta_seconds, time_buf, TIME_BUF_SIZE);
+
+                if (!download->log_anchor_saved) {
+                        printf("\033[s");
+                        download->log_anchor_saved = true;
+                }
+
+                dm_log_position_row(row);
+
+                printf("[%zu/%zu] %s [%3.2f %s / %3.2f %s] "
+                                "%3d%% [%-*.*s] %3.2f %s (%3.2f %s) - %s ETA",
+                                transfer->idx + 1,
+                                download->download_count,
+                                download->filename[transfer->idx],
+                                dlnow_conv, dlnow_unit,
+                                dltotal_conv, dltotal_unit,
+                                percent,
+                                (int)dlstr_len, progress_len, dlstr,
+                                dlspeed_conv, dlspeed_unit,
+                                dlspeed_bits_conv, dlspeed_bits_unit,
+                                time_buf);
+
+                transfer->update_log = false;
         }
 
-        if (dlnow <= dltotal) {
-                dlremaining = (unsigned long)(dltotal - dlnow);
-                if (dlspeed != 0L)
-                        eta_seconds = (unsigned long)dlremaining / (unsigned long)dlspeed;
-        }
-
-        dm_format_time(eta_seconds, time_buf, TIME_BUF_SIZE);
-
-        printf(ASCII_CLEAR_LINE 
-                        "[%zu/%zu] %s [%3.2f %s / %3.2f %s] %3d%% [%-*.*s] %3.2f %s (%3.2f %s) - %s ETA",
-                        download->transfer->idx + 1, download->transfer_count,
-                        download->filename[download->transfer->idx],
-                        dlnow_conv, dlnow_unit,
-                        dltotal_conv, dltotal_unit,
-                        percent,
-                        (int)dlstr_len, progress_len, dlstr,
-                        dlspeed_conv, dlspeed_unit,
-                        dlspeed_bits_conv, dlspeed_bits_unit,
-                        time_buf);
         fflush(stdout);
-out:
-        return;
 }

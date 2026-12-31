@@ -19,7 +19,7 @@
 #define ASCII_CYAN_BOLD         "\033[1;36m"
 #define ASCII_WHITE_BOLD        "\033[1;37m"
 
-#define ASCII_CLEAR_LINE        "\r\033[2K"
+#define ASCII_CLEAR_LINE        "\033[2K\r"
 #define ASCII_RESET             "\033[0m"
 
 #endif
