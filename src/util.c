@@ -21,3 +21,9 @@ const char *base_path(const char *path)
 
         return path;
 }
+
+void clear_buf(char *buf, size_t buf_size)
+{
+        for (size_t i = 0; i < buf_size; i++)
+                buf[i] = ' ';
+}

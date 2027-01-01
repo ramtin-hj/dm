@@ -71,7 +71,7 @@ int main(int argc, char *argv[])
 
         if (download.mode == DOWNLOAD_ASYNC) {
                 printf("\033[u");
-                printf("\033[%zuB\r", download.transfer_count - 1);
+                printf("\033[%zuB\r", download.transfer_count);
         }
 
         retval = EXIT_SUCCESS;
@@ -898,11 +898,16 @@ void dm_format_time(char *buf, size_t buf_size, unsigned long seconds)
 
 void dm_format_progress(char *buf, size_t buf_size, size_t progress_len)
 {
+        if (!buf || buf_size == 0)
+                return;
+
+        if (progress_len >= buf_size)
+                progress_len = buf_size - 1;
+
         for (size_t i = 0; i < buf_size; i++)
-                if (i < progress_len)
-                        buf[i] = PROGRESS_FULL_CHAR;
-                else
-                        buf[i] = PROGRESS_EMPTY_CHAR;
+                buf[i] = i < progress_len
+                        ? PROGRESS_FULL_CHAR
+                        : PROGRESS_EMPTY_CHAR;
 
         buf[progress_len] = PROGRESS_ARROW_CHAR;
 }
@@ -1003,9 +1008,9 @@ void dm_log_download(struct dm_download *download)
 
                         dm_log_position_row(row);
 
-                        printf("[%*zu/%-*zu] %-15s "
-                               "[%.2f %s / unknown] "
-                               "%.2f %s (%.2f %s)",
+                        printf("[%*zu/%-*zu] %-10s "
+                               "[%3.3g %s / unknown] "
+                               "%.3g %s (%.3g %s)",
                                idx_width, transfer->idx + 1,
                                idx_width, download->download_count,
                                download->filename[transfer->idx],
@@ -1054,17 +1059,17 @@ void dm_log_download(struct dm_download *download)
 
                 dm_log_position_row(row);
 
-                printf("[%*zu/%-*zu] %-15s "
-                       "[%.2f %s / %.2f %s] "
+                printf("[%*zu/%-*zu] %-10s "
                        "%3d%% [%s] "
-                       "%.2f %s (%.2f %s) - %s ETA",
+                       "[%3.3g %s / %3.3g %s] "
+                       "%.3g %s (%.3g %s) %s ETA",
                        idx_width, transfer->idx + 1,
                        idx_width, download->download_count,
                        download->filename[transfer->idx],
-                       dlnow_conv, dlnow_unit,
-                       dltotal_conv, dltotal_unit,
                        percent,
                        transfer->progress_buf,
+                       dlnow_conv, dlnow_unit,
+                       dltotal_conv, dltotal_unit,
                        dlspeed_conv, dlspeed_unit,
                        dlspeed_bits_conv, dlspeed_bits_unit,
                        transfer->time_buf);
