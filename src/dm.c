@@ -193,6 +193,7 @@ int dm_download_init(struct dm_download *download)
         download->filepath = NULL;
         download->download_count = 0;
         download->log_anchor_saved = false;
+        download->no_progress = false;
 
         retval = DM_OK;
 
@@ -297,7 +298,8 @@ static CURLcode dm_configure_easy(struct dm_transfer *transfer)
         SETOPT(CURLOPT_XFERINFOFUNCTION, dm_progress_cb);
         SETOPT(CURLOPT_XFERINFODATA, transfer);
 
-        SETOPT(CURLOPT_NOPROGRESS, (long)!PROGRESS_BAR_FLAG);
+        SETOPT(CURLOPT_NOPROGRESS,
+                        (long)transfer->download->no_progress);
         SETOPT(CURLOPT_LOW_SPEED_LIMIT, LOW_SPEED_LIMIT_FLAG);
         SETOPT(CURLOPT_LOW_SPEED_TIME, LOW_SPEED_TIME_FLAG);
         SETOPT(CURLOPT_FOLLOWLOCATION, FOLLOWLOCATION_FLAG);
@@ -522,12 +524,12 @@ int dm_parse_args(struct dm_context *ctx,
 {
         int retval = -DM_FAIL;
 
-        if (!ctx || !ps)
+        if (!ctx || !download || !ps)
                 goto out;
 
         int opt;
         size_t optarg_len, new_size;
-        bool slash = false;
+        bool slash;
 
         int long_opt_idx = 0;
         struct parg_option long_opt[] = {
@@ -535,82 +537,98 @@ int dm_parse_args(struct dm_context *ctx,
                 {"version", PARG_NOARG, NULL, 'v'},
                 {"dir", PARG_REQARG, NULL, 'd'},
                 {"directory", PARG_REQARG, NULL, 'd'},
-                {"file", PARG_REQARG, NULL, 'f'},
-                {"sync", PARG_NOARG, NULL, OPT_SYNC}
+                {"input", PARG_REQARG, NULL, 'i'},
+                {"sync", PARG_NOARG, NULL, OPT_SYNC},
+                {"silent", PARG_NOARG, NULL, OPT_SILENT}
         };
 
         while ((opt = parg_getopt_long(ps,
                                         argc,
                                         argv,
                                         optstr,
-                                        &long_opt[long_opt_idx],
-                                        &long_opt_idx))
-                        != -1) {
+                                        long_opt,
+                                        &long_opt_idx)) != -1) {
                 switch (opt) {
                         case 'v':
                                 dm_log_version();
-                                exit(EXIT_SUCCESS);
+                                retval = DM_OK;
+                                goto out;
+
                         case 'h':
                                 dm_log_help();
-                                exit(EXIT_SUCCESS);
+                                retval = DM_OK;
+                                goto out;
+
                         case 'd':
-                                /* 
-                                 * TODO: Since Windows supports both forward and backwards
-                                 * slashes in it's paths, a more exhaustive approach must
-                                 * be taken for appending trailing slashes.
-                                 */
-                                optarg_len = strlen(ps->optarg);
-                                if (optarg_len == 0) {
-                                        LOG_ERROR("path argument cannot be empty");
-                                        exit(EXIT_FAILURE);
+                                if (ctx->dirpath) {
+                                        LOG_ERROR("destination directory already specified.");
+                                        goto out;
                                 }
 
-                                if (optarg_len >= 1 && ps->optarg[optarg_len - 1] == '/')
-                                        slash = true;
+                                optarg_len = strlen(ps->optarg);
+
+                                if (optarg_len == 0) {
+                                        LOG_ERROR("path argument cannot be empty.");
+                                        goto out;
+                                }
+
+                                slash = ps->optarg[optarg_len - 1] == '/';
 
                                 if (slash) {
                                         ctx->dirpath = strdup(ps->optarg);
-                                        if (!ctx->dirpath)
-                                                exit(EXIT_FAILURE);
-                                        break;
+                                } else {
+                                        new_size = optarg_len + 2;
+
+                                        ctx->dirpath = malloc(new_size);
+                                        if (ctx->dirpath) {
+                                                memcpy(ctx->dirpath,
+                                                                ps->optarg,
+                                                                optarg_len);
+                                                ctx->dirpath[new_size - 2] = '/';
+                                                ctx->dirpath[new_size - 1] = '\0';
+                                        }
                                 }
 
-                                /* 
-                                 * Allocating enough size for the forward slash and the
-                                 * null character. 
-                                 */
-                                new_size = optarg_len + 2;
-
-                                ctx->dirpath = malloc(new_size);
                                 if (!ctx->dirpath)
-                                        exit(EXIT_FAILURE);
-
-                                memcpy(ctx->dirpath, ps->optarg, optarg_len);
-
-                                ctx->dirpath[new_size - 2] = '/';
-                                ctx->dirpath[new_size - 1] = '\0';
+                                        goto out;
 
                                 break;
-                        case 'f':
+
+                        case 'i':
+                                if (ctx->input_filepath) {
+                                        LOG_ERROR("input file already specified.");
+                                        goto out;
+                                }
+
                                 ctx->input_method = INPUT_FILE;
 
                                 ctx->input_filepath = strdup(ps->optarg);
                                 if (!ctx->input_filepath)
-                                        exit(EXIT_FAILURE);
+                                        goto out;
 
                                 break;
+
                         case OPT_SYNC:
                                 download->mode = DOWNLOAD_SYNC;
                                 break;
-                        case ':': 
-                                LOG_ERROR_VA("'%c' option requires a value", ps->optopt); 
-                                exit(EXIT_FAILURE);
-                        case '?': 
-                                LOG_ERROR_VA("unknown option: '%c'", ps->optopt);
-                                exit(EXIT_FAILURE);
+
+                        case OPT_SILENT:
+                                download->no_progress = true;
+                                break;
+
+                        case ':':
+                                LOG_ERROR_VA("'%c' option requires a value.",
+                                                ps->optopt);
+                                goto out;
+
+                        case '?':
+                                LOG_ERROR_VA("unknown option: '%c'.",
+                                                ps->optopt);
+                                goto out;
+
                         default:
-                                LOG_ERROR("unknown parsing error");
-                                exit(EXIT_FAILURE);
+                                LOG_ERROR("unknown parsing error.");
+                                goto out;
                 }
         }
 
@@ -931,9 +949,10 @@ void dm_log_help(void)
         LOG("\t-v: display version number.");
         LOG("\t-h: display this help message.");
         LOG("\t-d <path>: specify a directory (does not create the directory!).");
-        LOG("\t-f <file>: specify a file containing URI.");
+        LOG("\t-i <input file>: input specify a file containing URI.");
         putc('\n', stdout);
         LOG("\t--sync: use synchronous downloads (asynchronous by default).");
+        LOG("\t--silent: disable download progress (enabled by default).");
 }
 
 void dm_log_position_row(size_t row)

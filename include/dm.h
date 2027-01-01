@@ -9,13 +9,12 @@
 #define VERSION_MAJOR   1
 #define VERSION_MINOR   1
 #define MIN_ARGC        2
-#define OPTION_STRING   ":vhd:f:"
-#define OPT_SYNC        256
+#define OPTION_STRING   ":vhd:i:"
 
 #define PROGRESS_EMPTY_CHAR     '.'
 #define PROGRESS_FULL_CHAR      '-'
 #define PROGRESS_ARROW_CHAR     '>'
-#define MAX_FILENAME_LEN        16
+#define MAX_FILENAME_LEN        40
 
 /* Buffer sizes */
 #define INPUT_BUF_SIZE          1024 
@@ -42,7 +41,6 @@
 #define MINUTES_PER_HOUR        60ULL
 
 /* Libcurl flags */
-#define PROGRESS_BAR_FLAG       1L
 #define FOLLOWLOCATION_FLAG     1L
 #define LOW_SPEED_LIMIT_FLAG    1L
 #define LOW_SPEED_TIME_FLAG     30L
@@ -59,6 +57,11 @@
 #define FILE_MODE_READ_APPEND_TRUNC     "a+"
 
 #define HEADER_FILENAME_KEY        "filename=" 
+
+enum arg_id {
+        OPT_SYNC = 256,
+        OPT_SILENT
+};
 
 enum input_method {
         INPUT_CLI,
@@ -105,7 +108,7 @@ struct dm_download {
         size_t download_count, transfer_count;
         struct dm_transfer *transfer;
 
-        bool log_anchor_saved;
+        bool log_anchor_saved, no_progress;
 };
 
 struct dm_transfer_stats {
