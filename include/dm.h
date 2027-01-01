@@ -12,9 +12,14 @@
 #define OPTION_STRING   ":vhd:f:"
 #define OPT_SYNC        256
 
+#define PROGRESS_EMPTY_CHAR  '.'
+#define PROGRESS_FULL_CHAR   '-'
+#define PROGRESS_ARROW_CHAR  '>'
+
 /* Buffer sizes */
-#define INPUT_BUF_SIZE  1024 
-#define TIME_BUF_SIZE   16 
+#define INPUT_BUF_SIZE          1024 
+#define TIME_BUF_SIZE           16 
+#define PROGRESS_BUF_SIZE       30
 
 /* Dynamic array constants */
 #define DYN_ARR_BASE_CAP        10
@@ -113,6 +118,9 @@ struct dm_transfer {
         CURL *easy;
 
         char error[CURL_ERROR_SIZE];
+        char time_buf[TIME_BUF_SIZE];
+        char progress_buf[PROGRESS_BUF_SIZE];
+
         CURLcode result;
         bool added, log_rendered, update_log;
 
@@ -140,12 +148,6 @@ static const char *const speed_unit_bits[] = {
         "kbps",
         "bits/s"
 };
-
-static const char dlstr[] = "#########################";
-static size_t dlstr_len = ARR_LEN(dlstr) - 1;
-
-static char time_buf[TIME_BUF_SIZE];
-static char err_buf[CURL_ERROR_SIZE];
 
 static const char *exec_name;
 
@@ -183,9 +185,11 @@ int dm_input_file(struct dm_context *dm_ctx,
                 FILE *input_file);
 int dm_conv_size(double *size, const char **unit);
 int dm_conv_speed(double *speed, const char **unit);
-void dm_format_time(unsigned long seconds, char *buf, size_t buf_size);
+void dm_format_time(char *buf, size_t buf_size, unsigned long seconds);
+void dm_format_progress(char *buf, size_t buf_size, size_t progress_len);
+void dm_log_position_row(size_t row);
 void dm_log_version(void);
 void dm_log_usage(void);
 void dm_log_help(void);
-void dm_log_download_progress(struct dm_download *download);
+void dm_log_download(struct dm_download *download);
 #endif

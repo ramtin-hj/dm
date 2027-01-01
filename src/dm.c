@@ -70,7 +70,7 @@ int main(int argc, char *argv[])
                         LOG_ERROR_VA("download %zu out of %zu failed: %s",
                                         download.transfer->idx + 1,
                                         download.download_count,
-                                        err_buf);
+                                        download.transfer->error);
                 goto out_curl_cleanup;
         }
 
@@ -140,7 +140,7 @@ int dm_progress_cb(void *clientp,
 
         download = transfer->download;
 
-        dm_log_download_progress(download);
+        dm_log_download(download);
 
         return 0;
 }
@@ -866,7 +866,8 @@ out:
         return retval;
 }
 
-void dm_format_time(unsigned long seconds, char *buf, size_t buf_size) {
+void dm_format_time(char *buf, size_t buf_size, unsigned long seconds)
+{
         /* 
          * Fallback for unknown, infinite, or 
          * excessively long ETAs (more than 24 hours).
@@ -887,6 +888,17 @@ void dm_format_time(unsigned long seconds, char *buf, size_t buf_size) {
                                 (int)seconds);
         } else
                 snprintf(buf, buf_size, "%02d:%02d", (int)minutes, (int)seconds);
+}
+
+void dm_format_progress(char *buf, size_t buf_size, size_t progress_len)
+{
+        for (size_t i = 0; i < buf_size; i++)
+                if (i < progress_len)
+                        buf[i] = PROGRESS_FULL_CHAR;
+                else
+                        buf[i] = PROGRESS_EMPTY_CHAR;
+
+        buf[progress_len] = PROGRESS_ARROW_CHAR;
 }
 
 void dm_log_version(void)
@@ -912,7 +924,7 @@ void dm_log_help(void)
         LOG("\t--sync: use synchronous downloads.");
 }
 
-static void dm_log_position_row(size_t row)
+void dm_log_position_row(size_t row)
 {
         printf("\033[u\r");
 
@@ -922,7 +934,7 @@ static void dm_log_position_row(size_t row)
         printf(ASCII_CLEAR_LINE);
 }
 
-void dm_log_download_progress(struct dm_download *download)
+void dm_log_download(struct dm_download *download)
 {
         struct dm_transfer *transfer;
         const struct dm_transfer_stats *stats;
@@ -936,11 +948,13 @@ void dm_log_download_progress(struct dm_download *download)
         unsigned long dlremaining, eta_seconds;
 
         double progress;
-        int percent, progress_len;
-        size_t row;
+        int percent, idx_width;
+        size_t progress_len, row;
 
         if (!download || !download->transfer)
                 return;
+
+        idx_width = snprintf(NULL, 0, "%zu", download->download_count);
 
         for (size_t i = 0; i < download->transfer_count; i++) {
                 transfer = &download->transfer[i];
@@ -983,14 +997,15 @@ void dm_log_download_progress(struct dm_download *download)
 
                         dm_log_position_row(row);
 
-                        printf("[%zu/%zu] %s [%3.2f %s / unknown] "
-                                        "%3.2f %s (%3.2f %s)",
-                                        transfer->idx + 1,
-                                        download->download_count,
-                                        download->filename[transfer->idx],
-                                        dlnow_conv, dlnow_unit,
-                                        dlspeed_conv, dlspeed_unit,
-                                        dlspeed_bits_conv, dlspeed_bits_unit);
+                        printf("[%*zu/%-*zu] %-15s "
+                               "[%.2f %s / unknown] "
+                               "%.2f %s (%.2f %s)",
+                               idx_width, transfer->idx + 1,
+                               idx_width, download->download_count,
+                               download->filename[transfer->idx],
+                               dlnow_conv, dlnow_unit,
+                               dlspeed_conv, dlspeed_unit,
+                               dlspeed_bits_conv, dlspeed_bits_unit);
 
                         transfer->update_log = false;
                         continue;
@@ -1009,7 +1024,7 @@ void dm_log_download_progress(struct dm_download *download)
                         progress = 1.0;
 
                 percent = (int)round(progress * 100.0);
-                progress_len = (int)round(progress * (double)dlstr_len);
+                progress_len = (size_t)round(progress * PROGRESS_BUF_SIZE);
 
                 dlremaining = 0;
                 eta_seconds = 0;
@@ -1023,7 +1038,8 @@ void dm_log_download_progress(struct dm_download *download)
                                         (unsigned long)stats->dlspeed;
                 }
 
-                dm_format_time(eta_seconds, time_buf, TIME_BUF_SIZE);
+                dm_format_time(transfer->time_buf, TIME_BUF_SIZE, eta_seconds);
+                dm_format_progress(transfer->progress_buf, PROGRESS_BUF_SIZE, progress_len);
 
                 if (!download->log_anchor_saved) {
                         printf("\033[s");
@@ -1032,18 +1048,20 @@ void dm_log_download_progress(struct dm_download *download)
 
                 dm_log_position_row(row);
 
-                printf("[%zu/%zu] %s [%3.2f %s / %3.2f %s] "
-                                "%3d%% [%-*.*s] %3.2f %s (%3.2f %s) - %s ETA",
-                                transfer->idx + 1,
-                                download->download_count,
-                                download->filename[transfer->idx],
-                                dlnow_conv, dlnow_unit,
-                                dltotal_conv, dltotal_unit,
-                                percent,
-                                (int)dlstr_len, progress_len, dlstr,
-                                dlspeed_conv, dlspeed_unit,
-                                dlspeed_bits_conv, dlspeed_bits_unit,
-                                time_buf);
+                printf("[%*zu/%-*zu] %-15s "
+                       "[%.2f %s / %.2f %s] "
+                       "%3d%% [%s] "
+                       "%.2f %s (%.2f %s) - %s ETA",
+                       idx_width, transfer->idx + 1,
+                       idx_width, download->download_count,
+                       download->filename[transfer->idx],
+                       dlnow_conv, dlnow_unit,
+                       dltotal_conv, dltotal_unit,
+                       percent,
+                       transfer->progress_buf,
+                       dlspeed_conv, dlspeed_unit,
+                       dlspeed_bits_conv, dlspeed_bits_unit,
+                       transfer->time_buf);
 
                 transfer->update_log = false;
         }
