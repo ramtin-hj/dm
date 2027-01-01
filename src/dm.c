@@ -959,13 +959,22 @@ void dm_log_download(struct dm_download *download)
         unsigned long dlremaining, eta_seconds;
 
         double progress;
-        int percent, idx_width;
+        int percent, idx_width, max_len;
         size_t progress_len, row;
 
         if (!download || !download->transfer)
                 return;
 
         idx_width = snprintf(NULL, 0, "%zu", download->download_count);
+
+        /*
+         * I did not want to use a magic number here;
+         * however, since suitable macros were
+         * already taken, I had no choice. This 
+         * number represents the max printable length
+         * of filenames.
+         */
+        max_len = 16;
 
         for (size_t i = 0; i < download->transfer_count; i++) {
                 transfer = &download->transfer[i];
@@ -1008,12 +1017,14 @@ void dm_log_download(struct dm_download *download)
 
                         dm_log_position_row(row);
 
-                        printf("[%*zu/%-*zu] %-10s "
+                        printf("[%*zu/%-*zu] %-*.*s%s "
                                "[%3.3g %s / unknown] "
                                "%.3g %s (%.3g %s)",
                                idx_width, transfer->idx + 1,
                                idx_width, download->download_count,
-                               download->filename[transfer->idx],
+                               max_len,
+                               (int)(max_len - 3), download->filename[transfer->idx],
+                               strlen(download->filename[transfer->idx]) > (size_t)max_len ? "..." : "",
                                dlnow_conv, dlnow_unit,
                                dlspeed_conv, dlspeed_unit,
                                dlspeed_bits_conv, dlspeed_bits_unit);
@@ -1059,13 +1070,15 @@ void dm_log_download(struct dm_download *download)
 
                 dm_log_position_row(row);
 
-                printf("[%*zu/%-*zu] %-10s "
+                printf("[%*zu/%-*zu] %-*.*s%s "
                        "%3d%% [%s] "
                        "[%3.3g %s / %3.3g %s] "
                        "%.3g %s (%.3g %s) %s ETA",
                        idx_width, transfer->idx + 1,
                        idx_width, download->download_count,
-                       download->filename[transfer->idx],
+                       max_len,
+                       (int)(max_len - 3), download->filename[transfer->idx],
+                       strlen(download->filename[transfer->idx]) > (size_t)max_len ? "..." : "",
                        percent,
                        transfer->progress_buf,
                        dlnow_conv, dlnow_unit,
