@@ -144,6 +144,11 @@ static const char *const speed_unit_bits[] = {
 static const char dlstr[] = "#########################";
 static size_t dlstr_len = ARR_LEN(dlstr) - 1;
 
+static char time_buf[TIME_BUF_SIZE];
+static char err_buf[CURL_ERROR_SIZE];
+
+static const char *exec_name;
+
 size_t dm_header_cb(char *buffer,
                 size_t size,
                 size_t nitems,

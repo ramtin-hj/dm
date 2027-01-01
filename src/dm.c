@@ -9,15 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <parg/parg.h>
 #include <curl/curl.h>
 #include <curl/easy.h>
 #include <curl/multi.h>
-#include <parg/parg.h>
-
-char time_buf[TIME_BUF_SIZE];
-char err_buf[CURL_ERROR_SIZE];
-
-const char *exec_name;
 
 int main(int argc, char *argv[])
 {
@@ -83,13 +78,6 @@ int main(int argc, char *argv[])
                 printf("\033[u");
                 printf("\033[%zuB\r", download.transfer_count - 1);
         }
-
-        /*
-         * Appending a new-line character in stdout
-         * to ensure that the following shell prompt
-         * gets drawn on a new line. 
-         */
-        putc('\n', stdout);
 
         retval = EXIT_SUCCESS;
 
@@ -161,6 +149,9 @@ size_t dm_data_cb(char *buffer, size_t size, size_t nmemb, void *userp)
 {
         FILE *file = userp;
 
+        if (!userp)
+                return 0;
+
         /*
          * Pass 1 as the element size so fwrite's return value
          * aligns with libcurl's expectations of bytes written.
@@ -200,11 +191,11 @@ int dm_download_init(struct dm_download *download)
 
         download->mode = DOWNLOAD_ASYNC;
         download->url = NULL;
+        download->transfer = NULL;
+        download->server_filename = NULL;
         download->filename = NULL;
         download->filepath = NULL;
-        download->server_filename = NULL;
         download->download_count = 0;
-        download->transfer = NULL;
         download->log_anchor_saved = false;
 
         retval = DM_OK;
@@ -293,11 +284,11 @@ static CURLcode dm_configure_easy(struct dm_transfer *transfer)
 {
         CURLcode res;
 
-#define SETOPT(option, value) \
-        do { \
+#define SETOPT(option, value)                                          \
+        do {                                                           \
                 res = curl_easy_setopt(transfer->easy, option, value); \
-                if (res != CURLE_OK) \
-                        return res; \
+                if (res != CURLE_OK)                                   \
+                        return res;                                    \
         } while (0)
 
         SETOPT(CURLOPT_ERRORBUFFER, transfer->error);
@@ -305,7 +296,7 @@ static CURLcode dm_configure_easy(struct dm_transfer *transfer)
         SETOPT(CURLOPT_WRITEDATA, transfer->file);
 
         SETOPT(CURLOPT_HEADERFUNCTION, dm_header_cb);
-        SETOPT(CURLOPT_HEADERDATA, transfer);
+        SETOPT(CURLOPT_HEADERDATA, transfer->download);
 
         SETOPT(CURLOPT_XFERINFOFUNCTION, dm_progress_cb);
         SETOPT(CURLOPT_XFERINFODATA, transfer);
@@ -900,19 +891,19 @@ void dm_format_time(unsigned long seconds, char *buf, size_t buf_size) {
 
 void dm_log_version(void)
 {
-        LOG_VA("version %d.%d", VERSION_MAJOR, VERSION_MINOR);
+        LOG_VA("Version %d.%d", VERSION_MAJOR, VERSION_MINOR);
 }
 
 void dm_log_usage(void)
 {
-        LOG_VA("usage: %s [options] [URI]...", exec_name);
-        LOG_VA("for more info use '%s -h'", exec_name);
+        LOG_VA("Usage: %s [options] [URI]...", exec_name);
+        LOG_VA("For more info use '%s -h'", exec_name);
 }
 
 void dm_log_help(void)
 {
-        LOG_VA("usage: %s [options] [URI]...", exec_name);
-        LOG("options:");
+        LOG_VA("Usage: %s [options] [URI]...", exec_name);
+        LOG("Options:");
         LOG("\t-v: display version number.");
         LOG("\t-h: display this help message.");
         LOG("\t-d <path>: specify a directory (does not create the directory!).");
