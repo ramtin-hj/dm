@@ -2,6 +2,7 @@
 #include "log.h"
 #include "util.h"
 #include "ascii.h"
+#include <curl/system.h>
 #include <math.h>
 #include <errno.h>
 #include <stdio.h>
@@ -949,6 +950,7 @@ void dm_log_download(struct dm_download *download)
 {
         struct dm_transfer *transfer;
         const struct dm_transfer_stats *stats;
+        const char *filename;
 
         double dlnow_conv, dltotal_conv;
         double dlspeed_conv, dlspeed_bits_conv;
@@ -956,25 +958,17 @@ void dm_log_download(struct dm_download *download)
         const char *dlnow_unit, *dltotal_unit;
         const char *dlspeed_unit, *dlspeed_bits_unit;
 
-        unsigned long dlremaining, eta_seconds;
+        curl_off_t dlremaining;
+        unsigned long eta_seconds;
 
         double progress;
-        int percent, idx_width, max_len;
-        size_t progress_len, row;
+        int percent, idx_width;
+        size_t progress_len, row, filename_len, printable_len;
 
         if (!download || !download->transfer)
                 return;
 
         idx_width = snprintf(NULL, 0, "%zu", download->download_count);
-
-        /*
-         * I did not want to use a magic number here;
-         * however, since suitable macros were
-         * already taken, I had no choice. This 
-         * number represents the max printable length
-         * of filenames.
-         */
-        max_len = 16;
 
         for (size_t i = 0; i < download->transfer_count; i++) {
                 transfer = &download->transfer[i];
@@ -983,6 +977,11 @@ void dm_log_download(struct dm_download *download)
                         continue;
 
                 stats = &transfer->stats;
+                filename = download->filename[transfer->idx];
+
+                printable_len = filename_len > MAX_FILENAME_LEN
+                        ? MAX_FILENAME_LEN - 3
+                        : filename_len;
 
                 dlnow_conv = (double)stats->dlnow;
                 dlspeed_conv = (double)stats->dlspeed;
@@ -1012,23 +1011,19 @@ void dm_log_download(struct dm_download *download)
                                 download->log_anchor_saved = true;
                         }
 
-                        if (!transfer->log_rendered)
-                                transfer->log_rendered = true;
-
                         dm_log_position_row(row);
 
-                        printf("[%*zu/%-*zu] %-*.*s%s "
+                        printf("[%*zu/%-*zu] %-*.*s "
                                "[%3.3g %s / unknown] "
                                "%.3g %s (%.3g %s)",
                                idx_width, transfer->idx + 1,
                                idx_width, download->download_count,
-                               max_len,
-                               (int)(max_len - 3), download->filename[transfer->idx],
-                               strlen(download->filename[transfer->idx]) > (size_t)max_len ? "..." : "",
+                               MAX_FILENAME_LEN, (int)printable_len, filename,
                                dlnow_conv, dlnow_unit,
                                dlspeed_conv, dlspeed_unit,
                                dlspeed_bits_conv, dlspeed_bits_unit);
 
+                        transfer->log_rendered = true;
                         transfer->update_log = false;
                         continue;
                 }
@@ -1048,16 +1043,18 @@ void dm_log_download(struct dm_download *download)
                 percent = (int)round(progress * 100.0);
                 progress_len = (size_t)round(progress * PROGRESS_BUF_SIZE);
 
+                if (progress_len >= PROGRESS_BUF_SIZE)
+                        progress_len = PROGRESS_BUF_SIZE - 1;
+
                 dlremaining = 0;
                 eta_seconds = 0;
 
                 if (stats->dlnow <= stats->dltotal) {
-                        dlremaining = (unsigned long)
-                                (stats->dltotal - stats->dlnow);
+                        dlremaining = stats->dltotal - stats->dlnow;
 
                         if (stats->dlspeed > 0)
-                                eta_seconds = dlremaining /
-                                        (unsigned long)stats->dlspeed;
+                                eta_seconds = (unsigned long)(dlremaining / stats->dlspeed
+                                                + (dlremaining % stats->dlspeed != 0));
                 }
 
                 dm_format_time(transfer->time_buf, TIME_BUF_SIZE, eta_seconds);
@@ -1070,15 +1067,13 @@ void dm_log_download(struct dm_download *download)
 
                 dm_log_position_row(row);
 
-                printf("[%*zu/%-*zu] %-*.*s%s "
+                printf("[%*zu/%-*zu] %-*.*s "
                        "%3d%% [%s] "
                        "[%3.3g %s / %3.3g %s] "
                        "%.3g %s (%.3g %s) %s ETA",
                        idx_width, transfer->idx + 1,
                        idx_width, download->download_count,
-                       max_len,
-                       (int)(max_len - 3), download->filename[transfer->idx],
-                       strlen(download->filename[transfer->idx]) > (size_t)max_len ? "..." : "",
+                       MAX_FILENAME_LEN, (int)printable_len, filename,
                        percent,
                        transfer->progress_buf,
                        dlnow_conv, dlnow_unit,
@@ -1087,6 +1082,7 @@ void dm_log_download(struct dm_download *download)
                        dlspeed_bits_conv, dlspeed_bits_unit,
                        transfer->time_buf);
 
+                transfer->log_rendered = true;
                 transfer->update_log = false;
         }
 
