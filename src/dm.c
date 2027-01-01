@@ -933,7 +933,7 @@ void dm_log_help(void)
         LOG("\t-d <path>: specify a directory (does not create the directory!).");
         LOG("\t-f <file>: specify a file containing URI.");
         putc('\n', stdout);
-        LOG("\t--sync: use synchronous downloads.");
+        LOG("\t--sync: use synchronous downloads (asynchronous by default).");
 }
 
 void dm_log_position_row(size_t row)
