@@ -15,7 +15,7 @@
 #define PROGRESS_EMPTY_CHAR     '.'
 #define PROGRESS_FULL_CHAR      '-'
 #define PROGRESS_ARROW_CHAR     '>'
-#define MAX_FILENAME_LEN        32
+#define MAX_FILENAME_LEN        16
 
 /* Buffer sizes */
 #define INPUT_BUF_SIZE          1024 
