@@ -66,11 +66,6 @@ int main(int argc, char *argv[])
         }
 
         if (dm_download_perform(&ctx, &download) != DM_OK) {
-                if (download.transfer)
-                        LOG_ERROR_VA("download %zu out of %zu failed: %s",
-                                        download.transfer->idx + 1,
-                                        download.download_count,
-                                        download.transfer->error);
                 goto out_curl_cleanup;
         }
 
@@ -357,11 +352,16 @@ int dm_download_sync(struct dm_download *download)
                 fclose(transfer->file);
                 transfer->file = NULL;
 
-                if (transfer->result != CURLE_OK)
-                        goto out_curl_cleanup;
-        }
+                retval = DM_OK;
 
-        retval = DM_OK;
+                if (transfer->result != CURLE_OK) {
+                        retval = -DM_FAIL;
+                        LOG_ERROR_VA("download %zu out of %zu failed: %s",
+                                        transfer->idx + 1,
+                                        transfer->download->download_count,
+                                        transfer->error);
+                }
+        }
 
 out_file_cleanup:
         if (transfer->file)
@@ -479,6 +479,12 @@ int dm_download_async(struct dm_download *download)
 out_multi_cleanup:
         for (size_t i = 0; i < download->transfer_count; i++) {
                 struct dm_transfer *transfer = &download->transfer[i];
+
+                if (transfer && retval != DM_OK)
+                        LOG_ERROR_VA("download %zu out of %zu failed: %s",
+                                        transfer->idx + 1,
+                                        transfer->download->download_count,
+                                        transfer->error);
 
                 if (transfer->added) {
                         curl_multi_remove_handle(multi, transfer->easy);
